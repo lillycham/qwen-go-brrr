@@ -704,7 +704,7 @@ struct QgbEngine {
             [enc setBuffer:y_f32 offset:y_off atIndex:3];
             [enc setBuffer:(res_f32 ? res_f32 : y_f32) offset:(res_f32 ? res_off : y_off) atIndex:4];
             [enc setBytes:&lp length:sizeof(lp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + 63) / 64, (M + 31) / 32, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + 63) / 64, (M + 63) / 64, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
     }
@@ -791,7 +791,7 @@ struct QgbEngine {
             [enc setBuffer:buf_mid_h16 offset:0 atIndex:6];
             [enc setBytes:&gp length:sizeof(gp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake((T + 15) / 16, cfg.num_attention_heads, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         }
 
         encode_linear(enc, o_proj, buf_mid_h16, 0, x_f32, 0, x_f32, 0, T, true);
