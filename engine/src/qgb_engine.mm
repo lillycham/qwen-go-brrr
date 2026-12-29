@@ -1781,6 +1781,59 @@ int main(int argc, char** argv) {
             return {7734, 264, 351, 992, 709, 310, 12204, 73111, 25};
         };
 
+        if (mode == "profile") {
+            // Replay the actual linear dispatches with independent, fixed inputs.
+            // Report effective weight bytes per second, not DRAM counter readings.
+            std::vector<const QgbTensorEntry*> matrices;
+            for (const auto& l : eng.layers) {
+                matrices.push_back(l.is_full ? &l.qkv_proj : &l.qkvzba_proj);
+                matrices.push_back(l.is_full ? &l.o_proj : &l.out_proj);
+                matrices.push_back(&l.gate_up_proj);
+                matrices.push_back(&l.down_proj);
+            }
+            matrices.push_back(&eng.lm_head);
+            uint64_t bytes = 0;
+            for (auto w : matrices) bytes += w->nbytes + w->sb_nbytes;
+            auto x = static_cast<__fp16*>(eng.buf_mid_h16.contents);
+            for (size_t i = 0; i < 8 * eng.cfg.intermediate_size; ++i)
+                x[i] = float(int(i % 127) - 63) / 64.0f;
+
+            for (uint32_t rows : {0u, 1u, 5u, 8u}) {
+                for (int trial = -2; trial < 7; ++trial) {
+                    @autoreleasepool {
+                        const auto start = std::chrono::steady_clock::now();
+                        id<MTLCommandBuffer> cb = [eng.queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        for (auto w : matrices) {
+                            auto output = w == &eng.lm_head ? eng.buf_logits : eng.buf_proj;
+                            // Zero denotes one output group per matrix to estimate dispatch costs.
+                            QgbTensorEntry small = *w;
+                            if (!rows) {
+                                small.shape[0] = 4;
+                                small.shape[1] = 64;
+                            }
+                            eng.encode_linear(enc, small, eng.buf_mid_h16, 0, output, 0, nil, 0,
+                                              std::max(1u, rows), false);
+                        }
+                        [enc endEncoding];
+                        auto encoded = std::chrono::steady_clock::now();
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        auto end = std::chrono::steady_clock::now();
+                        if (cb.status != MTLCommandBufferStatusCompleted) return 1;
+                        if (trial < 0) continue;
+                        double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+                        std::printf("rows=%u dispatches=%zu gpu_ms=%.4f encode_ms=%.4f wall_ms=%.4f effective_GBps=%.2f\n",
+                                    rows, matrices.size(), ms,
+                                    std::chrono::duration<double, std::milli>(encoded-start).count(),
+                                    std::chrono::duration<double, std::milli>(end-start).count(),
+                                    rows && ms > 0 ? bytes / (1e6 * ms) : 0.0);
+                    }
+                }
+            }
+            return 0;
+        }
+
         if (mode == "spec-parity") {
             auto prompt = load_prompt_tokens();
             uint32_t N = bench_decode;
