@@ -160,6 +160,7 @@ struct QgbEngine {
     id<MTLComputePipelineState> pso_gemv_k1 = nil;
     id<MTLComputePipelineState> pso_reg_mma = nil;
     id<MTLComputePipelineState> pso_gemm_prefill = nil;
+    id<MTLComputePipelineState> pso_gemm_prefill_bm32 = nil;
     id<MTLComputePipelineState> pso_conv1d_rep = nil;
     id<MTLComputePipelineState> pso_qk_l2 = nil;
     id<MTLComputePipelineState> pso_gates = nil;
@@ -351,6 +352,7 @@ struct QgbEngine {
         pso_gemv_k1         = make_pso("q4_g64_split_gemv_k1");
         pso_reg_mma         = make_pso("q4_g64_split_reg_mma_tiled");
         pso_gemm_prefill    = make_pso("q4_g64_split_gemm_prefill");
+        pso_gemm_prefill_bm32 = make_pso("q4_g64_split_gemm_prefill_bm32");
         pso_conv1d_rep      = make_pso("deltanet_conv1d_replay");
         pso_qk_l2           = make_pso("deltanet_qk_l2norm");
         pso_gates           = make_pso("deltanet_gates_f32");
@@ -767,6 +769,18 @@ struct QgbEngine {
             const uint32_t rows = 8 * thin_tiles;
             [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + rows - 1) / rows, (M + 7) / 8, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (M <= 32) {
+            // Short-prompt path: BM=32 eliminates padding waste (M=29: 9% vs 55%).
+            // 12 KiB shmem preserves 2 TGs/core residency (same as 16 KiB baseline).
+            [enc setComputePipelineState:pso_gemm_prefill_bm32];
+            bind_weight(enc, w.offset, 0);
+            bind_weight(enc, w.sb_offset, 1);
+            [enc setBuffer:x_h16 offset:x_off atIndex:2];
+            [enc setBuffer:y_f32 offset:y_off atIndex:3];
+            [enc setBuffer:(res_f32 ? res_f32 : y_f32) offset:(res_f32 ? res_off : y_off) atIndex:4];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + 63) / 64, (M + 31) / 32, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         } else {
             [enc setComputePipelineState:pso_gemm_prefill];
             bind_weight(enc, w.offset, 0);
@@ -785,15 +799,18 @@ struct QgbEngine {
                           const QgbTensorEntry& k_norm, const QgbTensorEntry& o_proj,
                           const KvCacheQ4& kv,
                           id<MTLBuffer> x_f32, id<MTLBuffer> x_h16,
-                          uint32_t T, uint32_t cur_past, bool kv_only = false) {
+                          uint32_t T, uint32_t cur_past, bool kv_only = false,
+                          bool last_only = false) {
+        const bool slice_last = (!kv_only && last_only && T > 1);
+        const bool split_q_last = (slice_last && (chain_greedy || cfg.hidden_size >= 4096));
         auto projection = qkv_proj;
-        if (kv_only) {
+        const size_t q_rows = 2 * cfg.num_attention_heads * cfg.head_dim;
+        if (kv_only || split_q_last) {
             // Q and its gate precede K,V in the fused Q4 matrix.
-            const size_t skip = 2 * cfg.num_attention_heads * cfg.head_dim;
             const size_t cols = projection.shape[1];
-            projection.offset += skip * (cols / 2);
-            projection.sb_offset += skip * (cols / 64) * sizeof(uint32_t);
-            projection.shape[0] -= skip;
+            projection.offset += q_rows * (cols / 2);
+            projection.sb_offset += q_rows * (cols / 64) * sizeof(uint32_t);
+            projection.shape[0] -= q_rows;
         }
         encode_linear(enc, projection, x_h16, 0, buf_proj, 0, nil, 0, T, false);
 
@@ -817,21 +834,42 @@ struct QgbEngine {
         // MTP refresh only needs the new keys and values for future steps.
         if (kv_only) return;
 
+        uint32_t T_q = T;
+        uint32_t past_q = cur_past;
+        size_t q_buf_off = 0;
+        size_t x_out_off = 0;
+        if (slice_last) {
+            if (split_q_last) {
+                auto q_proj = qkv_proj;
+                q_proj.shape[0] = (uint32_t)q_rows;
+                size_t last_h16_off = (size_t)(T - 1) * cfg.hidden_size * sizeof(uint16_t);
+                encode_linear(enc, q_proj, x_h16, last_h16_off, buf_proj, 0, nil, 0, 1, false);
+                ap.projection_stride = (uint32_t)q_rows;
+            } else {
+                q_buf_off = (size_t)(T - 1) * projection.shape[0] * sizeof(float);
+            }
+            T_q = 1;
+            past_q = cur_past + T - 1;
+            x_out_off = (size_t)(T - 1) * cfg.hidden_size * sizeof(float);
+            ap.T = 1;
+            ap.past_len = past_q;
+        }
+
         [enc setComputePipelineState:pso_attn_prep_q];
-        [enc setBuffer:buf_proj offset:0 atIndex:0];
+        [enc setBuffer:buf_proj offset:q_buf_off atIndex:0];
         bind_weight(enc, q_norm.offset, 1);
         [enc setBuffer:buf_Q offset:0 atIndex:2];
         [enc setBuffer:buf_gate_h16 offset:0 atIndex:3];
         [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T_q, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        if (T <= kMaxVerify) {
+        if (T_q <= kMaxVerify) {
             // T-shared Split-KV Q4 FlashDecoding (adaptive n_splits 1..32, shares KV across 4 GQA heads x up to 4 verify rows!)
-            uint32_t end_pos = cur_past + T;
+            uint32_t end_pos = past_q + T_q;
             uint32_t n_splits = std::min<uint32_t>(kSplitKvMaxSplits, std::max<uint32_t>(1u, (end_pos + 63u) / 64u));
             SplitKvParams sp{
-                T, cur_past, max_seq,
+                T_q, past_q, max_seq,
                 cfg.num_attention_heads, cfg.num_key_value_heads,
                 cfg.head_dim, n_splits, 1.0f / std::sqrt(float(cfg.head_dim))
             };
@@ -845,7 +883,7 @@ struct QgbEngine {
             [enc setBuffer:buf_skv_l offset:0 atIndex:6];
             [enc setBuffer:buf_skv_o offset:0 atIndex:7];
             [enc setBytes:&sp length:sizeof(sp) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, n_splits, (T + 3) / 4)
+            [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, n_splits, (T_q + 3) / 4)
                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
             [enc setComputePipelineState:pso_splitkv_2];
@@ -855,12 +893,12 @@ struct QgbEngine {
             [enc setBuffer:buf_skv_o offset:0 atIndex:3];
             [enc setBuffer:buf_mid_h16 offset:0 atIndex:4];
             [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T_q, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else {
             // Tiled FlashAttention-2 Prefill MMA for Q4_g64 KV (handles ALL T >= 9, eliminates T=9..15 slow path!)
             AttnGqaParams gp{
-                T, cur_past, max_seq,
+                T_q, past_q, max_seq,
                 cfg.num_attention_heads, cfg.num_key_value_heads,
                 cfg.head_dim, 1.0f / std::sqrt(float(cfg.head_dim))
             };
@@ -873,11 +911,11 @@ struct QgbEngine {
             [enc setBuffer:kv.v_sb offset:0 atIndex:5];
             [enc setBuffer:buf_mid_h16 offset:0 atIndex:6];
             [enc setBytes:&gp length:sizeof(gp) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((T + 15) / 16, cfg.num_attention_heads, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((T_q + 15) / 16, cfg.num_attention_heads, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         }
 
-        encode_linear(enc, o_proj, buf_mid_h16, 0, x_f32, 0, x_f32, 0, T, true);
+        encode_linear(enc, o_proj, buf_mid_h16, 0, x_f32, x_out_off, x_f32, x_out_off, T_q, true);
     }
 
     // Core trunk forward pass:
@@ -1200,38 +1238,39 @@ struct QgbEngine {
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
             encode_full_attn(enc, mtp.qkv_proj, mtp.q_norm, mtp.k_norm, mtp.o_proj,
-                             mtp_kv_cache, buf_mtp_x, buf_x_h16, T, mtp_past_len, !emit_draft);
+                             mtp_kv_cache, buf_mtp_x, buf_x_h16, T, mtp_past_len, !emit_draft, emit_draft);
             if (!emit_draft) {
                 mtp_past_len += T;
                 break;
             }
 
+            // Only the final token (T - 1) feeds mtp.final_norm and draft logits.
+            size_t last_off = (size_t)(T - 1) * D * sizeof(float);
             {
-                RmsNormParams rp{T, D, cfg.rms_norm_eps, 0};
+                RmsNormParams rp{1, D, cfg.rms_norm_eps, 0};
                 [enc setComputePipelineState:pso_rmsnorm];
-                [enc setBuffer:buf_mtp_x offset:0 atIndex:0];
-                [enc setBuffer:buf_mtp_x offset:0 atIndex:1];
+                [enc setBuffer:buf_mtp_x offset:last_off atIndex:0];
+                [enc setBuffer:buf_mtp_x offset:last_off atIndex:1];
                 bind_weight(enc, mtp.post_norm.offset, 2);
                 [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
                 [enc setBytes:&rp length:sizeof(rp) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            encode_linear(enc, mtp.gate_up_proj, buf_x_h16, 0, buf_proj, 0, nil, 0, T, false);
+            encode_linear(enc, mtp.gate_up_proj, buf_x_h16, 0, buf_proj, 0, nil, 0, 1, false);
             {
-                SwiGluParams sp{T, inter};
+                SwiGluParams sp{1, inter};
                 [enc setComputePipelineState:pso_swiglu];
                 [enc setBuffer:buf_proj offset:0 atIndex:0];
                 [enc setBuffer:buf_mid_h16 offset:0 atIndex:1];
                 [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(inter, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreads:MTLSizeMake(inter, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            encode_linear(enc, mtp.down_proj, buf_mid_h16, 0, buf_mtp_x, 0, buf_mtp_x, 0, T, true);
+            encode_linear(enc, mtp.down_proj, buf_mid_h16, 0, buf_mtp_x, last_off, buf_mtp_x, last_off, 1, true);
 
             // 4. Final mtp.norm + Zero-RAM shortlist LM head + argmax or topk8_softmax
             uint32_t short_total = n_shortlist + kSpecCount;
 
             if (emit_draft) {
-                size_t last_off = (size_t)(T - 1) * D * sizeof(float);
                 RmsNormParams rp{1, D, cfg.rms_norm_eps, 0};
                 [enc setComputePipelineState:pso_rmsnorm];
                 [enc setBuffer:buf_mtp_x offset:last_off atIndex:0];
