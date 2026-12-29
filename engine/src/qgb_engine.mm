@@ -38,6 +38,7 @@ struct GatedNormParams  { uint32_t T, H_v, qkvzba_stride; float eps; };
 struct AttnPrepParams {
     uint32_t T, past_len, max_seq, H_q, H_kv, D_head, D_rot;
     float eps, rope_theta;
+    uint32_t projection_stride;
 };
 struct AttnGqaParams {
     uint32_t T, past_len, max_seq, H_q, H_kv, D_head;
@@ -353,7 +354,7 @@ struct QgbEngine {
         pso_gdn_rep         = make_pso("gdn_step_replay_f32");
         pso_gated_norm      = make_pso("deltanet_gated_norm_f16");
         pso_attn_prep_q     = make_pso("attn_prep_q_rope");
-        pso_attn_prep_kv_q4 = make_pso("attn_prep_kv_rope_q4");
+        pso_attn_prep_kv_q4 = make_pso("attn_prep_kv_rope_q4_strided");
         pso_fa_prefill_q4   = make_pso("flash_attn_prefill_gqa_q4");
         pso_splitkv_q4_1    = make_pso("attn_gqa_splitkv_q4_stage1");
         pso_splitkv_2       = make_pso("attn_gqa_splitkv_reduce");
@@ -778,13 +779,22 @@ struct QgbEngine {
                           const KvCacheQ4& kv,
                           id<MTLBuffer> x_f32, id<MTLBuffer> x_h16,
                           uint32_t T, uint32_t cur_past, bool kv_only = false) {
-        encode_linear(enc, qkv_proj, x_h16, 0, buf_proj, 0, nil, 0, T, false);
+        auto projection = qkv_proj;
+        if (kv_only) {
+            // Q and its gate precede K,V in the fused Q4 matrix.
+            const size_t skip = 2 * cfg.num_attention_heads * cfg.head_dim;
+            const size_t cols = projection.shape[1];
+            projection.offset += skip * (cols / 2);
+            projection.sb_offset += skip * (cols / 64) * sizeof(uint32_t);
+            projection.shape[0] -= skip;
+        }
+        encode_linear(enc, projection, x_h16, 0, buf_proj, 0, nil, 0, T, false);
 
         AttnPrepParams ap{
             T, cur_past, max_seq,
             cfg.num_attention_heads, cfg.num_key_value_heads,
             cfg.head_dim, cfg.rotary_dim,
-            cfg.rms_norm_eps, cfg.rope_theta
+            cfg.rms_norm_eps, cfg.rope_theta, projection.shape[0]
         };
         [enc setComputePipelineState:pso_attn_prep_kv_q4];
         [enc setBuffer:buf_proj offset:0 atIndex:0];

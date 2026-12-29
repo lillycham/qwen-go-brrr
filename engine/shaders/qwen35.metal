@@ -72,6 +72,7 @@ struct AttnPrepParams {
     uint D_rot;         // 64
     float eps;
     float rope_theta;   // 1e7
+    uint projection_stride;
 };
 
 struct AttnGqaParams {
@@ -771,7 +772,7 @@ kernel void attn_prep_q_rope(
     for (int i = 0; i < 8; ++i) Q_out[out_base + i * 32 + lane] = qv[i];
 }
 
-kernel void attn_prep_kv_rope_q4(
+kernel void attn_prep_kv_rope_q4_strided(
     device const float*      qkv      [[buffer(0)]],
     device const float*      k_norm_w [[buffer(1)]],
     device uint8_t*          K_q      [[buffer(2)]], // [H_kv, max_seq, 128]
@@ -787,8 +788,9 @@ kernel void attn_prep_kv_rope_q4(
     uint seq_pos = p.past_len + t;
     if (hkv >= p.H_kv || t >= p.T || seq_pos >= p.max_seq) return;
 
-    ulong k_in = (ulong)t * 10240 + 8192 + hkv * 256;
-    ulong v_in = (ulong)t * 10240 + 9216 + hkv * 256;
+    ulong end = (ulong)(t + 1) * p.projection_stride;
+    ulong k_in = end - 2048 + hkv * 256;
+    ulong v_in = k_in + 1024;
 
     float kv[8], vv[8];
     float sq = 0.0f;
