@@ -2,8 +2,8 @@ build/
 .cache/
 models/
 research/refs/
-bench/results/*.json
-bench/results/*.jsonl
+research/d2t_shortlist_*.json
+bench/results/
 *.metallib
 *.air
 .DS_Store
