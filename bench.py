@@ -1,5 +1,5 @@
 """Run from the repository root. Capture the unmodified engine once with --record."""
-import argparse, json, math, resource, signal, statistics, subprocess, time
+import contextlib, argparse, json, math, resource, signal, statistics, subprocess, sys, time
 from pathlib import Path
 
 p = argparse.ArgumentParser()
@@ -11,16 +11,17 @@ p.add_argument('--record', action='store_true')
 p.add_argument('--trials', type=int, default=5)
 p.add_argument('--draft', type=int, default=4)
 p.add_argument('--shortlist', type=int, default=49152)
+p.add_argument('--control-binary')
+p.add_argument('--control-shader')
 a = p.parse_args()
 if a.trials < 5:
     p.error('at least five timed trials required')
 prompts = json.loads(Path('bench/prompts.json').read_text())
 gold = None if a.record else json.loads(a.gold.read_text())
-cmd = [a.binary, '--model', a.model, '--shader', a.shader, '--max-seq', '1024']
 def timeout(*_):
     raise TimeoutError('engine request')
 signal.signal(signal.SIGALRM, timeout)
-def run():
+def run(proc):
     tokens, gen, pp, accepted, drafts = [], 0, 0, 0, 0
     start = time.perf_counter()
     for ids in prompts:
@@ -49,26 +50,48 @@ def run():
 def stats(xs):
     return dict(median=statistics.median(xs), p95=sorted(xs)[math.ceil(.95*len(xs))-1],
                 variance=statistics.variance(xs), samples=xs)
-with subprocess.Popen(cmd+['--mode','serve-stdio'], stdin=subprocess.PIPE,
-                      stdout=subprocess.PIPE, text=True) as proc:
-    try:
-        first, _ = run()
-        if gold is None:
-            gold = first
-        run()
-        rows = [run()[1] for _ in range(a.trials)]
-    finally:
-        proc.stdin.close()
+@contextlib.contextmanager
+def engine(binary, shader):
+    command = [binary, '--model', a.model, '--shader', shader, '--max-seq', '1024', '--mode', 'serve-stdio']
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            yield proc
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if proc.returncode:
+            raise RuntimeError(proc.returncode)
+
+
+def summary(rows):
+    return {k:stats([r[k] for r in rows]) for k in rows[0]}
+
+
+results = {}
+with contextlib.ExitStack() as stack:
+    engines = [stack.enter_context(engine(a.binary, a.shader))]
+    if a.control_binary:
+        engines.append(stack.enter_context(engine(a.control_binary, a.control_shader or a.shader)))
+    rows = [[] for _ in engines]
+    for i in range(a.trials + 2):
+        order = range(len(engines))
+        for j in (reversed(order) if i % 2 else order):
+            first, row = run(engines[j])
+            if gold is None:
+                gold = first
+            if i >= 2:
+                rows[j].append(row)
+            print(i, j, round(row['tps'], 2), file=sys.stderr, flush=True)
+    if len(engines) == 2:
+        results['control'] = summary(rows[1])
+        results['gain_pct'] = stats([100*(x['tps']/y['tps']-1) for x,y in zip(*rows)])
 usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-if proc.returncode:
-    raise RuntimeError(proc.returncode)
 if a.record:
     with a.gold.open('x') as f:
         json.dump(gold, f)
 print(json.dumps(dict(gate=True, faults_including_load=usage.ru_majflt,
                       cpu_s=usage.ru_utime+usage.ru_stime,
-                      **{k:stats([r[k] for r in rows]) for k in rows[0]})))
+                      **summary(rows[0]), **results)))
