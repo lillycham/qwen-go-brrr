@@ -694,7 +694,7 @@ struct QgbEngine {
             [enc setBuffer:y_f32 offset:y_off atIndex:3];
             [enc setBuffer:(res_f32 ? res_f32 : y_f32) offset:(res_f32 ? res_off : y_off) atIndex:4];
             [enc setBytes:&lp length:sizeof(lp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + 15) / 16, (M + 7) / 8, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + 31) / 32, (M + 7) / 8, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             [enc setComputePipelineState:pso_gemm_prefill];

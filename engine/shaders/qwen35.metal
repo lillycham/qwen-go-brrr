@@ -278,7 +278,7 @@ kernel void q4_g64_split_reg_mma(
     uint2 tgpig    [[threadgroup_position_in_grid]]
 ) {
     constexpr short NSG = 8;
-    constexpr short NT  = 2;
+    constexpr short NT  = 4;
     const short fm = lane_fm(simd_lane);
     const short fn = lane_fn(simd_lane);
 
