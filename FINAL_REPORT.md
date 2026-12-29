@@ -20,6 +20,8 @@ The M4 4B comparison uses nominal thermal samples throughout both runs.
 The first M1 short test after two long runs fell from 38.75 to 36.59 tokens/s.
 After an idle interval, all five trials fell between 38.938 and 38.948 tokens/s.
 The log retains both results. The 9B M4 reference also slowed on its last trial.
+The M4 9B final run ended at fair thermal state. Its high variance prevents a clear speedup claim.
+An earlier launch used a stale binary during a rebuild. The gate rejected it. The table uses the matched pair.
 
 The long tests use 3,698 input tokens. One asks for an absent record. The other retrieves a known record.
 The positive reply contains the correct values but uses a C++ hexadecimal literal. It is invalid JSON.
