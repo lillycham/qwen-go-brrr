@@ -301,6 +301,7 @@ struct QgbEngine {
     static constexpr size_t kMaxCheckpoints = 2;
 
     ~QgbEngine() {
+        wbuf = nil;
         if (mapped && mapped != MAP_FAILED) munmap(mapped, mapped_len);
         if (fd >= 0) close(fd);
     }
@@ -1293,6 +1294,10 @@ struct QgbEngine {
         auto s = std::chrono::steady_clock::now();
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "MTP command failed: %s\n", cb.error.localizedDescription.UTF8String);
+            std::exit(1);
+        }
         auto e = std::chrono::steady_clock::now();
         if (out_gpu_ms) {
             *out_gpu_ms = (cb.GPUStartTime > 0 && cb.GPUEndTime > cb.GPUStartTime)
@@ -1611,9 +1616,12 @@ struct QgbEngine {
                 } else {
                     double dms = 0.0;
                     if (chain_greedy && !use_samp && K > 1) {
-                        forward_mtp_step(refresh_toks.data(), refresh_h.data(), n_ref,
-                                         true, n_shortlist, nullptr, nullptr, nullptr, nullptr,
-                                         &dms, drafts.data(), K);
+                        if (forward_mtp_step(refresh_toks.data(), refresh_h.data(), n_ref,
+                                             true, n_shortlist, nullptr, nullptr, nullptr, nullptr,
+                                             &dms, drafts.data(), K) < 0) {
+                            std::fprintf(stderr, "Invalid MTP draft chain\n");
+                            std::exit(1);
+                        }
                         st.draft_ms += dms;
                     } else {
                         drafts[0] = forward_mtp_step(refresh_toks.data(), refresh_h.data(), n_ref,
