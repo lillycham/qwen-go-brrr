@@ -1,0 +1,12 @@
+build/
+.cache/
+models/
+research/refs/
+bench/results/*.json
+bench/results/*.jsonl
+*.metallib
+*.air
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
