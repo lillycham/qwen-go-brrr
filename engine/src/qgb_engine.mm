@@ -150,6 +150,7 @@ struct QgbEngine {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
+    bool chain_greedy = false;
     uint32_t thin_tiles = 4;
 
     // Pipelines
@@ -169,6 +170,7 @@ struct QgbEngine {
     id<MTLComputePipelineState> pso_splitkv_q4_1 = nil;
     id<MTLComputePipelineState> pso_splitkv_2 = nil;
     id<MTLComputePipelineState> pso_swiglu = nil;
+    id<MTLComputePipelineState> pso_chain = nil;
     id<MTLComputePipelineState> pso_argmax_rows = nil;
     id<MTLComputePipelineState> pso_topk8_softmax = nil;
     id<MTLComputePipelineState> pso_mtp_concat = nil;
@@ -319,8 +321,10 @@ struct QgbEngine {
         device = MTLCreateSystemDefaultDevice();
         if (!device) return false;
         // M1 benefits from a wider tile. Keep the smaller register footprint on M4.
-        if ([device supportsFamily:MTLGPUFamilyApple7] && ![device supportsFamily:MTLGPUFamilyApple8])
+        if ([device supportsFamily:MTLGPUFamilyApple7] && ![device supportsFamily:MTLGPUFamilyApple8]) {
             thin_tiles = 6;
+            chain_greedy = true;
+        }
         queue = [device newCommandQueue];
 
         std::ifstream sf(shader_path);
@@ -354,6 +358,7 @@ struct QgbEngine {
         pso_splitkv_q4_1    = make_pso("attn_gqa_splitkv_q4_stage1");
         pso_splitkv_2       = make_pso("attn_gqa_splitkv_reduce");
         pso_swiglu          = make_pso("swiglu_f32_to_f16");
+        pso_chain           = make_pso("mtp_greedy_next");
         pso_argmax_rows     = make_pso("argmax_f32_rows_stage1");
         pso_topk8_softmax   = make_pso("topk8_softmax_f32_rows");
         pso_mtp_concat      = make_pso("mtp_pre_fc_concat_f16");
@@ -1125,9 +1130,11 @@ struct QgbEngine {
     int32_t forward_mtp_step(const int32_t* next_toks, const float* h_inputs, uint32_t T,
                              bool emit_draft, uint32_t n_shortlist, float* h_out_last = nullptr,
                              const SamplingParams* samp = nullptr, SparseDist* out_dist = nullptr,
-                             std::mt19937_64* rng = nullptr, double* out_gpu_ms = nullptr) {
+                             std::mt19937_64* rng = nullptr, double* out_gpu_ms = nullptr,
+                             int32_t* chain = nullptr, uint32_t count = 1) {
         if (!mtp.loaded || T == 0 || T > max_batch) return -1;
-        if (mtp_past_len + T > max_seq) return -1;
+        if (count == 0 || count > kMaxDraft || (count > 1 && !chain)) return -1;
+        if (mtp_past_len + T + count - 1 > max_seq) return -1;
 
         n_shortlist = std::min<uint32_t>(n_shortlist, kMaxShortlist);
         uint32_t D = cfg.hidden_size;
@@ -1140,111 +1147,129 @@ struct QgbEngine {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-        // 1. Pre-FC zero-centered norms + concat [e_norm, h_norm] -> buf_mtp_in [T, 2*D] F16
-        {
-            MtpConcatParams mp{T, D, D / 32, D / 64, cfg.rms_norm_eps};
-            [enc setComputePipelineState:pso_mtp_concat];
-            bind_weight(enc, embed_tokens.offset, 0);
-            bind_weight(enc, embed_tokens.sb_offset, 1);
-            [enc setBuffer:buf_ids offset:0 atIndex:2];
-            [enc setBuffer:buf_mtp_x offset:0 atIndex:3];
-            bind_weight(enc, mtp.pre_fc_norm_emb.offset, 4);
-            bind_weight(enc, mtp.pre_fc_norm_hid.offset, 5);
-            [enc setBuffer:buf_mtp_in offset:0 atIndex:6];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-
-        // 2. mtp.fc [D, 2*D] -> buf_mtp_x [T, D] F32
-        encode_linear(enc, mtp.fc, buf_mtp_in, 0, buf_mtp_x, 0, nil, 0, T, false);
-
-        // 3. 1 x Full Gated Attention decoder block (mtp.layers.0.*)
-        {
-            RmsNormParams rp{T, D, cfg.rms_norm_eps, 0};
-            [enc setComputePipelineState:pso_rmsnorm];
-            [enc setBuffer:buf_mtp_x offset:0 atIndex:0];
-            [enc setBuffer:buf_mtp_x offset:0 atIndex:1];
-            bind_weight(enc, mtp.input_norm.offset, 2);
-            [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-        encode_full_attn(enc, mtp.qkv_proj, mtp.q_norm, mtp.k_norm, mtp.o_proj,
-                         mtp_kv_cache, buf_mtp_x, buf_x_h16, T, mtp_past_len);
-
-        {
-            RmsNormParams rp{T, D, cfg.rms_norm_eps, 0};
-            [enc setComputePipelineState:pso_rmsnorm];
-            [enc setBuffer:buf_mtp_x offset:0 atIndex:0];
-            [enc setBuffer:buf_mtp_x offset:0 atIndex:1];
-            bind_weight(enc, mtp.post_norm.offset, 2);
-            [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-        encode_linear(enc, mtp.gate_up_proj, buf_x_h16, 0, buf_proj, 0, nil, 0, T, false);
-        {
-            SwiGluParams sp{T, inter};
-            [enc setComputePipelineState:pso_swiglu];
-            [enc setBuffer:buf_proj offset:0 atIndex:0];
-            [enc setBuffer:buf_mid_h16 offset:0 atIndex:1];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(inter, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        }
-        encode_linear(enc, mtp.down_proj, buf_mid_h16, 0, buf_mtp_x, 0, buf_mtp_x, 0, T, true);
-
-        // 4. Final mtp.norm + Zero-RAM shortlist LM head + argmax or topk8_softmax
-        bool use_short = (n_shortlist > 0 && n_shortlist < cfg.vocab_size);
-        uint32_t short_total = n_shortlist + kSpecCount;
-
-        if (emit_draft) {
-            size_t last_off = (size_t)(T - 1) * D * sizeof(float);
-            RmsNormParams rp{1, D, cfg.rms_norm_eps, 0};
-            [enc setComputePipelineState:pso_rmsnorm];
-            [enc setBuffer:buf_mtp_x offset:last_off atIndex:0];
-            [enc setBuffer:buf_mtp_x offset:last_off atIndex:1];
-            bind_weight(enc, mtp.final_norm.offset, 2);
-            [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            id<MTLBuffer> lbuf = nil;
-            uint32_t lV = 0;
-            if (use_short) {
-                ShortlistParams slp{n_shortlist, kSpecStart, kSpecCount, D};
-                [enc setComputePipelineState:pso_shortlist_k1];
-                bind_weight(enc, lm_head.offset, 0);
-                bind_weight(enc, lm_head.sb_offset, 1);
-                [enc setBuffer:buf_x_h16 offset:0 atIndex:2];
-                [enc setBuffer:buf_short_logits offset:0 atIndex:3];
-                [enc setBytes:&slp length:sizeof(slp) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((short_total + 3) / 4, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                lbuf = buf_short_logits;
-                lV = short_total;
-            } else {
-                encode_linear(enc, lm_head, buf_x_h16, 0, buf_logits, 0, nil, 0, 1, false);
-                lbuf = buf_logits;
-                lV = cfg.vocab_size;
+        const bool use_short = n_shortlist > 0 && n_shortlist < cfg.vocab_size;
+        for (uint32_t step = 0; step < count; ++step) {
+            if (step) T = 1;
+            // 1. Pre-FC zero-centered norms + concat [e_norm, h_norm] -> buf_mtp_in [T, 2*D] F16
+            {
+                MtpConcatParams mp{T, D, D / 32, D / 64, cfg.rms_norm_eps};
+                [enc setComputePipelineState:pso_mtp_concat];
+                bind_weight(enc, embed_tokens.offset, 0);
+                bind_weight(enc, embed_tokens.sb_offset, 1);
+                [enc setBuffer:buf_ids offset:step ? (step - 1) * sizeof(int32_t) : 0 atIndex:2];
+                [enc setBuffer:buf_mtp_x offset:0 atIndex:3];
+                bind_weight(enc, mtp.pre_fc_norm_emb.offset, 4);
+                bind_weight(enc, mtp.pre_fc_norm_hid.offset, 5);
+                [enc setBuffer:buf_mtp_in offset:0 atIndex:6];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
-            if (use_sampling) {
-                TopKParams tp{lV, 1.0f / std::max(1e-6f, samp->temp)};
-                [enc setComputePipelineState:pso_topk8_softmax];
-                [enc setBuffer:lbuf offset:0 atIndex:0];
-                [enc setBuffer:buf_arg_val offset:0 atIndex:1];
-                [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
-                [enc setBuffer:buf_arg_ml offset:0 atIndex:3];
-                [enc setBytes:&tp length:sizeof(tp) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                [enc setComputePipelineState:pso_argmax_rows];
-                [enc setBuffer:lbuf offset:0 atIndex:0];
-                [enc setBuffer:buf_arg_val offset:0 atIndex:1];
-                [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
-                [enc setBytes:&lV length:sizeof(lV) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            // 2. mtp.fc [D, 2*D] -> buf_mtp_x [T, D] F32
+            encode_linear(enc, mtp.fc, buf_mtp_in, 0, buf_mtp_x, 0, nil, 0, T, false);
+
+            // 3. 1 x Full Gated Attention decoder block (mtp.layers.0.*)
+            {
+                RmsNormParams rp{T, D, cfg.rms_norm_eps, 0};
+                [enc setComputePipelineState:pso_rmsnorm];
+                [enc setBuffer:buf_mtp_x offset:0 atIndex:0];
+                [enc setBuffer:buf_mtp_x offset:0 atIndex:1];
+                bind_weight(enc, mtp.input_norm.offset, 2);
+                [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            encode_full_attn(enc, mtp.qkv_proj, mtp.q_norm, mtp.k_norm, mtp.o_proj,
+                             mtp_kv_cache, buf_mtp_x, buf_x_h16, T, mtp_past_len);
+
+            {
+                RmsNormParams rp{T, D, cfg.rms_norm_eps, 0};
+                [enc setComputePipelineState:pso_rmsnorm];
+                [enc setBuffer:buf_mtp_x offset:0 atIndex:0];
+                [enc setBuffer:buf_mtp_x offset:0 atIndex:1];
+                bind_weight(enc, mtp.post_norm.offset, 2);
+                [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            encode_linear(enc, mtp.gate_up_proj, buf_x_h16, 0, buf_proj, 0, nil, 0, T, false);
+            {
+                SwiGluParams sp{T, inter};
+                [enc setComputePipelineState:pso_swiglu];
+                [enc setBuffer:buf_proj offset:0 atIndex:0];
+                [enc setBuffer:buf_mid_h16 offset:0 atIndex:1];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(inter, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            encode_linear(enc, mtp.down_proj, buf_mid_h16, 0, buf_mtp_x, 0, buf_mtp_x, 0, T, true);
+
+            // 4. Final mtp.norm + Zero-RAM shortlist LM head + argmax or topk8_softmax
+            uint32_t short_total = n_shortlist + kSpecCount;
+
+            if (emit_draft) {
+                size_t last_off = (size_t)(T - 1) * D * sizeof(float);
+                RmsNormParams rp{1, D, cfg.rms_norm_eps, 0};
+                [enc setComputePipelineState:pso_rmsnorm];
+                [enc setBuffer:buf_mtp_x offset:last_off atIndex:0];
+                [enc setBuffer:buf_mtp_x offset:last_off atIndex:1];
+                bind_weight(enc, mtp.final_norm.offset, 2);
+                [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                id<MTLBuffer> lbuf = nil;
+                uint32_t lV = 0;
+                if (use_short) {
+                    ShortlistParams slp{n_shortlist, kSpecStart, kSpecCount, D};
+                    [enc setComputePipelineState:pso_shortlist_k1];
+                    bind_weight(enc, lm_head.offset, 0);
+                    bind_weight(enc, lm_head.sb_offset, 1);
+                    [enc setBuffer:buf_x_h16 offset:0 atIndex:2];
+                    [enc setBuffer:buf_short_logits offset:0 atIndex:3];
+                    [enc setBytes:&slp length:sizeof(slp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((short_total + 3) / 4, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    lbuf = buf_short_logits;
+                    lV = short_total;
+                } else {
+                    encode_linear(enc, lm_head, buf_x_h16, 0, buf_logits, 0, nil, 0, 1, false);
+                    lbuf = buf_logits;
+                    lV = cfg.vocab_size;
+                }
+
+                if (use_sampling) {
+                    TopKParams tp{lV, 1.0f / std::max(1e-6f, samp->temp)};
+                    [enc setComputePipelineState:pso_topk8_softmax];
+                    [enc setBuffer:lbuf offset:0 atIndex:0];
+                    [enc setBuffer:buf_arg_val offset:0 atIndex:1];
+                    [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
+                    [enc setBuffer:buf_arg_ml offset:0 atIndex:3];
+                    [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_argmax_rows];
+                    [enc setBuffer:lbuf offset:0 atIndex:0];
+                    [enc setBuffer:buf_arg_val offset:0 atIndex:1];
+                    [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
+                    [enc setBytes:&lV length:sizeof(lV) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+
+            if (chain) {
+                // Reuse the input token buffer after the first concat. The next
+                // decoder reads only the token at the preceding step.
+                uint32_t params[] = {D, use_short ? n_shortlist : 0, kSpecStart, step};
+                [enc setComputePipelineState:pso_chain];
+                [enc setBuffer:buf_arg_val offset:0 atIndex:0];
+                [enc setBuffer:buf_arg_idx offset:0 atIndex:1];
+                [enc setBuffer:buf_ids offset:0 atIndex:2];
+                [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+                [enc setBuffer:buf_mtp_x offset:0 atIndex:4];
+                [enc setBytes:params length:sizeof(params) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            mtp_past_len += T;
         }
 
         [enc endEncoding];
@@ -1257,7 +1282,10 @@ struct QgbEngine {
                 ? (cb.GPUEndTime - cb.GPUStartTime) * 1e3
                 : std::chrono::duration<double, std::milli>(e - s).count();
         }
-        mtp_past_len += T;
+        if (chain) {
+            std::memcpy(chain, buf_ids.contents, count * sizeof(int32_t));
+            return chain[0];
+        }
 
         if (!emit_draft) return -1;
 
@@ -1565,24 +1593,31 @@ struct QgbEngine {
                     draft_dists.clear();
                 } else {
                     double dms = 0.0;
-                    drafts[0] = forward_mtp_step(refresh_toks.data(), refresh_h.data(), n_ref,
-                                                 true, n_shortlist, h_chain.data(),
-                                                 use_samp ? samp : nullptr,
-                                                 use_samp ? &draft_dists[0] : nullptr,
-                                                 rng, &dms);
-                    st.draft_ms += dms;
-                    refresh_toks.clear();
-                    refresh_h.clear();
-
-                    for (uint32_t k = 1; k < K; ++k) {
-                        double kms = 0.0;
-                        drafts[k] = forward_mtp_step(&drafts[k - 1], h_chain.data(), 1,
+                    if (chain_greedy && !use_samp && K > 1) {
+                        forward_mtp_step(refresh_toks.data(), refresh_h.data(), n_ref,
+                                         true, n_shortlist, nullptr, nullptr, nullptr, nullptr,
+                                         &dms, drafts.data(), K);
+                        st.draft_ms += dms;
+                    } else {
+                        drafts[0] = forward_mtp_step(refresh_toks.data(), refresh_h.data(), n_ref,
                                                      true, n_shortlist, h_chain.data(),
                                                      use_samp ? samp : nullptr,
-                                                     use_samp ? &draft_dists[k] : nullptr,
-                                                     rng, &kms);
-                        st.draft_ms += kms;
+                                                     use_samp ? &draft_dists[0] : nullptr,
+                                                     rng, &dms);
+                        st.draft_ms += dms;
+
+                        for (uint32_t k = 1; k < K; ++k) {
+                            double kms = 0.0;
+                            drafts[k] = forward_mtp_step(&drafts[k - 1], h_chain.data(), 1,
+                                                         true, n_shortlist, h_chain.data(),
+                                                         use_samp ? samp : nullptr,
+                                                         use_samp ? &draft_dists[k] : nullptr,
+                                                         rng, &kms);
+                            st.draft_ms += kms;
+                        }
                     }
+                    refresh_toks.clear();
+                    refresh_h.clear();
                     mtp_past_len = mtp_base_after_ref;
                 }
             } else {

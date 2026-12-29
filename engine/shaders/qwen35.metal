@@ -1549,3 +1549,33 @@ kernel void topk8_softmax_f32_rows(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// Complete the 256 partial maxima with the CPU's lowest-index tie break.
+// The next greedy MTP step consumes the normalized hidden vector as float.
+kernel void mtp_greedy_next(
+    device const float* scores [[buffer(0)]],
+    device const uint* indices [[buffer(1)]],
+    device int* tokens [[buffer(2)]],
+    device const half* hidden [[buffer(3)]],
+    device float* next_hidden [[buffer(4)]],
+    constant uint4& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    for (uint i = tid; i < p.x; i += 256) next_hidden[i] = float(hidden[i]);
+    threadgroup float values[8];
+    threadgroup uint ids[8];
+    float v = scores[tid];
+    float best = simd_max(v);
+    uint idx = simd_min(v == best ? indices[tid] : 0xffffffffu);
+    if ((tid & 31) == 0) {
+        values[tid >> 5] = best;
+        ids[tid >> 5] = idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        v = tid < 8 ? values[tid] : -INFINITY;
+        best = simd_max(v);
+        idx = simd_min(tid < 8 && v == best ? ids[tid] : 0xffffffffu);
+        if (!tid) tokens[p.w] = int(p.y && idx >= p.y ? p.z + idx - p.y : idx);
+    }
+}
