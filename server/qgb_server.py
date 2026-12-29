@@ -4,10 +4,11 @@
 Supports:
   - GET  /health
   - GET  /v1/models
-  - POST /v1/chat/completions (streaming SSE & non-streaming)
+  - POST /v1/chat/completions (HTTP/1.1 chunked SSE streaming & non-streaming)
   - Qwen3.5 chat_template.jinja with tools, thinking (<think> -> reasoning_content),
     and XML <tool_call> -> OpenAI tool_calls JSON conversion
   - Persistent pre-<think> prefix caching & hybrid N-gram + MTP speculative sampling
+  - Clean client-abort pipe draining (prevents stdio desync on Ctrl-C / disconnect)
 """
 
 from __future__ import annotations
@@ -64,7 +65,6 @@ def parse_qwen35_output(text: str, started_in_think: bool) -> tuple[str, str, li
             reasoning = r_part.strip()
             rest = rest.lstrip("\n")
         else:
-            # Truncated mid-think
             return rest.strip(), "", []
     elif "<think>" in rest and "</think>" in rest:
         pre, after_open = rest.split("<think>", 1)
@@ -98,12 +98,42 @@ def parse_qwen35_output(text: str, started_in_think: bool) -> tuple[str, str, li
     return reasoning, visible, tool_calls
 
 
+def _flatten_text_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return str(content)
+
+
 def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Prepare OpenAI messages for Qwen3.5's chat_template.jinja."""
-    out: list[dict[str, Any]] = []
+    """Prepare OpenAI messages for Qwen3.5's chat_template.jinja.
+
+    - Maps `developer` role -> `system`
+    - Merges multiple system messages into a single leading `system` message
+    - Parses assistant `tool_calls[].function.arguments` JSON strings into dicts
+    """
+    sys_parts: list[str] = []
+    rest: list[dict[str, Any]] = []
+
     for msg in messages:
         m = dict(msg)
-        if m.get("role") == "assistant" and m.get("tool_calls"):
+        role = m.get("role")
+        if role in ("system", "developer"):
+            txt = _flatten_text_content(m.get("content")).strip()
+            if txt:
+                sys_parts.append(txt)
+            continue
+
+        if role == "assistant" and m.get("tool_calls"):
             fixed_tcs = []
             for tc in m["tool_calls"]:
                 tc_copy = dict(tc)
@@ -119,7 +149,13 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 tc_copy["function"] = fn
                 fixed_tcs.append(tc_copy)
             m["tool_calls"] = fixed_tcs
-        out.append(m)
+
+        rest.append(m)
+
+    out: list[dict[str, Any]] = []
+    if sys_parts:
+        out.append({"role": "system", "content": "\n\n".join(sys_parts)})
+    out.extend(rest)
     return out
 
 
@@ -165,7 +201,6 @@ class QgbWorker:
             bufsize=1,
         )
         assert self.proc.stdin and self.proc.stdout
-        # Quick health check via RESET
         self.proc.stdin.write("RESET\n")
         self.proc.stdin.flush()
         r = self.proc.stdout.readline()
@@ -192,7 +227,11 @@ class QgbWorker:
         seed: int,
         use_cache: bool = True,
     ) -> Iterator[tuple[str, Any]]:
-        """Yields ('tok', [ids...]) batches live, then ('done', stats_dict)."""
+        """Yields ('tok', [ids...]) batches live, then ('done', stats_dict).
+
+        Always drains through DONE in a `finally:` block so client disconnects
+        (BrokenPipeError / GeneratorExit) never leave unread lines in stdout.
+        """
         assert self.proc.stdin and self.proc.stdout
         with self.lock:
             cmd = (
@@ -204,37 +243,83 @@ class QgbWorker:
             self.proc.stdin.write(cmd)
             self.proc.stdin.flush()
 
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    raise RuntimeError("qgb_engine exited unexpectedly")
-                line = line.strip()
-                if line.startswith("TOK "):
-                    toks = [int(x) for x in line[4:].split()]
-                    yield ("tok", toks)
-                elif line.startswith("DONE "):
-                    parts = line.split()
-                    stats = {
-                        "cache_hit": int(parts[1]),
-                        "eval_toks": int(parts[2]),
-                        "pp_ms": float(parts[3]),
-                        "gen_toks": int(parts[4]),
-                        "gen_ms": float(parts[5]),
-                        "draft_acc": int(parts[6]),
-                        "draft_tot": int(parts[7]),
-                        "ngram_steps": int(parts[8]),
-                        "gpu_mb": float(parts[9]),
-                    }
-                    yield ("done", stats)
-                    return
+            got_done = False
+            try:
+                while True:
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        got_done = True
+                        raise RuntimeError("qgb_engine exited unexpectedly")
+                    line = line.strip()
+                    if line.startswith("TOK "):
+                        toks = [int(x) for x in line[4:].split()]
+                        yield ("tok", toks)
+                    elif line.startswith("DONE "):
+                        got_done = True
+                        parts = line.split()
+                        stats = {
+                            "cache_hit": int(parts[1]),
+                            "eval_toks": int(parts[2]),
+                            "pp_ms": float(parts[3]),
+                            "gen_toks": int(parts[4]),
+                            "gen_ms": float(parts[5]),
+                            "draft_acc": int(parts[6]),
+                            "draft_tot": int(parts[7]),
+                            "ngram_steps": int(parts[8]),
+                            "gpu_mb": float(parts[9]),
+                        }
+                        yield ("done", stats)
+                        return
+            finally:
+                if not got_done and self.proc.poll() is None:
+                    drained = 0
+                    while True:
+                        line = self.proc.stdout.readline()
+                        if not line:
+                            break
+                        drained += 1
+                        if line.startswith("DONE "):
+                            break
+                    sys.stderr.write(
+                        f"[qgb-http] client disconnected mid-stream; drained {drained} engine lines to keep pipe synced\n"
+                    )
+                    sys.stderr.flush()
 
 
-def make_handler(worker: QgbWorker, model_name: str):
+def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+    te = (handler.headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        chunks: list[bytes] = []
+        while True:
+            size_line = handler.rfile.readline().strip()
+            if not size_line:
+                break
+            semi = size_line.find(b";")
+            if semi != -1:
+                size_line = size_line[:semi]
+            chunk_len = int(size_line, 16)
+            if chunk_len == 0:
+                # Consume trailing CRLF / trailer headers until empty line
+                while True:
+                    trailer = handler.rfile.readline()
+                    if trailer in (b"", b"\r\n", b"\n"):
+                        break
+                break
+            chunks.append(handler.rfile.read(chunk_len))
+            handler.rfile.readline()  # trailing CRLF
+        return b"".join(chunks)
+
+    length = int(handler.headers.get("Content-Length", "0"))
+    return handler.rfile.read(length) if length > 0 else b""
+
+
+def make_handler(worker: Any, model_name: str):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[qgb-http] {self.address_string()} - {fmt % args}\n")
+            sys.stderr.flush()
 
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -244,12 +329,24 @@ def make_handler(worker: QgbWorker, model_name: str):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
+
+        def _write_chunk(self, data: bytes) -> None:
+            if not data:
+                return
+            self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+            self.wfile.flush()
+
+        def _end_chunks(self) -> None:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self) -> None:
@@ -278,11 +375,12 @@ def make_handler(worker: QgbWorker, model_name: str):
                 self._send_json(404, {"error": {"message": f"Unknown path {self.path}"}})
                 return
 
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
+            raw = _read_request_body(self)
             try:
                 req = json.loads(raw.decode("utf-8"))
             except Exception as e:
+                sys.stderr.write(f"[qgb-http] 400 invalid JSON: {e}\n")
+                sys.stderr.flush()
                 self._send_json(400, {"error": {"message": f"Invalid JSON: {e}"}})
                 return
 
@@ -293,7 +391,15 @@ def make_handler(worker: QgbWorker, model_name: str):
 
             tools = req.get("tools")
             ctk = req.get("chat_template_kwargs") or {}
-            enable_thinking = req.get("enable_thinking", ctk.get("enable_thinking", True))
+            if "enable_thinking" in req:
+                enable_thinking = bool(req["enable_thinking"])
+            elif "enable_thinking" in ctk:
+                enable_thinking = bool(ctk["enable_thinking"])
+            elif req.get("reasoning_effort") == "none":
+                enable_thinking = False
+            else:
+                enable_thinking = True
+
             stream = bool(req.get("stream", False))
             max_tokens = int(req.get("max_completion_tokens") or req.get("max_tokens") or 2048)
             temp = float(req.get("temperature", 0.7))
@@ -309,23 +415,44 @@ def make_handler(worker: QgbWorker, model_name: str):
                     tools=tools if tools else None,
                     tokenize=False,
                     add_generation_prompt=True,
-                    enable_thinking=bool(enable_thinking),
+                    enable_thinking=enable_thinking,
                 )
             except Exception as e:
+                sys.stderr.write(f"[qgb-http] 400 chat_template error: {e}\n")
+                sys.stderr.flush()
                 self._send_json(400, {"error": {"message": f"chat_template error: {e}"}})
                 return
 
             prompt_ids = worker.tokenizer.encode(prompt_str, add_special_tokens=False)
             if len(prompt_ids) >= worker.max_seq:
-                self._send_json(
-                    400,
-                    {"error": {"message": f"Prompt length {len(prompt_ids)} exceeds max_seq={worker.max_seq}"}},
-                )
+                msg_err = f"Prompt length {len(prompt_ids)} exceeds max_seq={worker.max_seq}"
+                sys.stderr.write(f"[qgb-http] 400 {msg_err}\n")
+                sys.stderr.flush()
+                self._send_json(400, {"error": {"message": msg_err}})
                 return
+
+            n_tools = len(tools) if isinstance(tools, list) else 0
+            sys.stderr.write(
+                f"[qgb-http] -> chat/completions stream={stream} prompt={len(prompt_ids)} tok "
+                f"max_new={max_tokens} temp={temp:.2f} think={enable_thinking} tools={n_tools}\n"
+            )
+            sys.stderr.flush()
 
             req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
-            started_in_think = bool(enable_thinking)
+            started_in_think = enable_thinking
+
+            def log_done(stats: dict[str, Any], n_gen: int) -> None:
+                gen_s = stats.get("gen_ms", 0.0) * 1e-3
+                gen_tps = (max(0, n_gen - 1) / gen_s) if gen_s > 0 else 0.0
+                sys.stderr.write(
+                    f"[qgb-http] <- done cache_hit={stats.get('cache_hit', 0)}/{len(prompt_ids)} "
+                    f"eval={stats.get('eval_toks', 0)} pp={stats.get('pp_ms', 0.0):.0f}ms "
+                    f"gen={n_gen} tok ({gen_tps:.1f} t/s) "
+                    f"draft={stats.get('draft_acc', 0)}/{stats.get('draft_tot', 0)} "
+                    f"gpu={stats.get('gpu_mb', 0.0):.0f}MiB\n"
+                )
+                sys.stderr.flush()
 
             if not stream:
                 all_ids: list[int] = []
@@ -336,6 +463,7 @@ def make_handler(worker: QgbWorker, model_name: str):
                     elif kind == "done":
                         stats = payload
 
+                log_done(stats, len(all_ids))
                 hit_eos = bool(all_ids and all_ids[-1] in EOS_IDS)
                 clean_ids = [t for t in all_ids if t not in EOS_IDS]
                 raw_text = worker.tokenizer.decode(clean_ids, skip_special_tokens=False)
@@ -366,64 +494,80 @@ def make_handler(worker: QgbWorker, model_name: str):
                 self._send_json(200, resp)
                 return
 
-            # Streaming SSE mode
+            # Streaming HTTP/1.1 chunked SSE mode
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
+            self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
             def send_sse(obj: dict[str, Any]) -> None:
                 data = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
-                self.wfile.write(data)
-                self.wfile.flush()
+                self._write_chunk(data)
 
-            send_sse(
-                {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": req_model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
-                }
-            )
-
-            all_ids: list[int] = []
-            stats: dict[str, Any] = {}
+            all_ids = []
+            stats = {}
             in_think = started_in_think
             in_tool = False
             sent_text_len = 0
             pending_buf = ""
             full_clean_ids: list[int] = []
 
-            for kind, payload in worker.stream_tokens(prompt_ids, max_tokens, temp, top_p, top_k, seed):
-                if kind == "done":
-                    stats = payload
-                    break
+            try:
+                send_sse(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": req_model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    }
+                )
 
-                all_ids.extend(payload)
-                for tid in payload:
-                    if tid not in EOS_IDS:
-                        full_clean_ids.append(tid)
+                for kind, payload in worker.stream_tokens(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                    if kind == "done":
+                        stats = payload
+                        break
 
-                decoded = worker.tokenizer.decode(full_clean_ids, skip_special_tokens=False)
-                # Avoid emitting incomplete replacement chars at UTF-8 boundaries
-                if decoded.endswith("\ufffd"):
-                    continue
-                new_text = decoded[sent_text_len:]
-                sent_text_len = len(decoded)
-                if not new_text:
-                    continue
+                    all_ids.extend(payload)
+                    for tid in payload:
+                        if tid not in EOS_IDS:
+                            full_clean_ids.append(tid)
 
-                pending_buf += new_text
+                    decoded = worker.tokenizer.decode(full_clean_ids, skip_special_tokens=False)
+                    if decoded.endswith("\ufffd"):
+                        continue
+                    new_text = decoded[sent_text_len:]
+                    sent_text_len = len(decoded)
+                    if not new_text:
+                        continue
 
-                while pending_buf:
-                    if in_think:
-                        end_idx = pending_buf.find("</think>")
-                        if end_idx != -1:
-                            chunk = pending_buf[:end_idx]
-                            if chunk:
+                    pending_buf += new_text
+
+                    while pending_buf:
+                        if in_think:
+                            end_idx = pending_buf.find("</think>")
+                            if end_idx != -1:
+                                chunk = pending_buf[:end_idx]
+                                if chunk:
+                                    send_sse(
+                                        {
+                                            "id": req_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": req_model,
+                                            "choices": [
+                                                {"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": None}
+                                            ],
+                                        }
+                                    )
+                                pending_buf = pending_buf[end_idx + len("</think>") :].lstrip("\n")
+                                in_think = False
+                                continue
+                            if len(pending_buf) > 8:
+                                emit = pending_buf[:-8]
+                                pending_buf = pending_buf[-8:]
                                 send_sse(
                                     {
                                         "id": req_id,
@@ -431,132 +575,116 @@ def make_handler(worker: QgbWorker, model_name: str):
                                         "created": created,
                                         "model": req_model,
                                         "choices": [
-                                            {"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": None}
+                                            {"index": 0, "delta": {"reasoning_content": emit}, "finish_reason": None}
                                         ],
                                     }
                                 )
-                            pending_buf = pending_buf[end_idx + len("</think>") :].lstrip("\n")
-                            in_think = False
-                            continue
-                        # Keep trailing up to 7 chars in case "</think>" is split across batches
-                        if len(pending_buf) > 8:
-                            emit = pending_buf[:-8]
-                            pending_buf = pending_buf[-8:]
-                            send_sse(
-                                {
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": req_model,
-                                    "choices": [
-                                        {"index": 0, "delta": {"reasoning_content": emit}, "finish_reason": None}
-                                    ],
-                                }
-                            )
-                        break
-                    elif not in_tool:
-                        tc_idx = pending_buf.find("<tool_call>")
-                        if tc_idx != -1:
-                            pre = pending_buf[:tc_idx]
-                            if pre:
+                            break
+                        elif not in_tool:
+                            tc_idx = pending_buf.find("<tool_call>")
+                            if tc_idx != -1:
+                                pre = pending_buf[:tc_idx]
+                                if pre:
+                                    send_sse(
+                                        {
+                                            "id": req_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": req_model,
+                                            "choices": [{"index": 0, "delta": {"content": pre}, "finish_reason": None}],
+                                        }
+                                    )
+                                pending_buf = pending_buf[tc_idx:]
+                                in_tool = True
+                                break
+                            if len(pending_buf) > 11:
+                                emit = pending_buf[:-11]
+                                pending_buf = pending_buf[-11:]
                                 send_sse(
                                     {
                                         "id": req_id,
                                         "object": "chat.completion.chunk",
                                         "created": created,
                                         "model": req_model,
-                                        "choices": [{"index": 0, "delta": {"content": pre}, "finish_reason": None}],
+                                        "choices": [{"index": 0, "delta": {"content": emit}, "finish_reason": None}],
                                     }
                                 )
-                            pending_buf = pending_buf[tc_idx:]
-                            in_tool = True
                             break
-                        if len(pending_buf) > 11:
-                            emit = pending_buf[:-11]
-                            pending_buf = pending_buf[-11:]
-                            send_sse(
-                                {
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": req_model,
-                                    "choices": [{"index": 0, "delta": {"content": emit}, "finish_reason": None}],
-                                }
-                            )
-                        break
-                    else:
-                        # Buffering tool_call XML until completion
-                        break
+                        else:
+                            break
 
-            # Flush any remaining buffered text or parsed tool calls
-            tool_calls: list[dict[str, Any]] = []
-            if in_tool:
-                _, trailing_vis, tool_calls = parse_qwen35_output(pending_buf, False)
-                if trailing_vis:
+                tool_calls: list[dict[str, Any]] = []
+                if in_tool:
+                    _, trailing_vis, tool_calls = parse_qwen35_output(pending_buf, False)
+                    if trailing_vis:
+                        send_sse(
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": req_model,
+                                "choices": [{"index": 0, "delta": {"content": trailing_vis}, "finish_reason": None}],
+                            }
+                        )
+                    for idx, tc in enumerate(tool_calls):
+                        send_sse(
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": req_model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": idx,
+                                                    "id": tc["id"],
+                                                    "type": "function",
+                                                    "function": tc["function"],
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        )
+                elif pending_buf:
+                    key = "reasoning_content" if in_think else "content"
                     send_sse(
                         {
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": req_model,
-                            "choices": [{"index": 0, "delta": {"content": trailing_vis}, "finish_reason": None}],
+                            "choices": [{"index": 0, "delta": {key: pending_buf}, "finish_reason": None}],
                         }
                     )
-                for idx, tc in enumerate(tool_calls):
-                    send_sse(
-                        {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": req_model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {
-                                        "tool_calls": [
-                                            {
-                                                "index": idx,
-                                                "id": tc["id"],
-                                                "type": "function",
-                                                "function": tc["function"],
-                                            }
-                                        ]
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                    )
-            elif pending_buf:
-                key = "reasoning_content" if in_think else "content"
+
+                hit_eos = bool(all_ids and all_ids[-1] in EOS_IDS)
+                finish_reason = "tool_calls" if tool_calls else ("stop" if hit_eos else "length")
                 send_sse(
                     {
                         "id": req_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": req_model,
-                        "choices": [{"index": 0, "delta": {key: pending_buf}, "finish_reason": None}],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        "usage": {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": len(all_ids),
+                            "total_tokens": len(prompt_ids) + len(all_ids),
+                        },
                     }
                 )
-
-            hit_eos = bool(all_ids and all_ids[-1] in EOS_IDS)
-            finish_reason = "tool_calls" if tool_calls else ("stop" if hit_eos else "length")
-            send_sse(
-                {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": req_model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                    "usage": {
-                        "prompt_tokens": len(prompt_ids),
-                        "completion_tokens": len(all_ids),
-                        "total_tokens": len(prompt_ids) + len(all_ids),
-                    },
-                }
-            )
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+                self._write_chunk(b"data: [DONE]\n\n")
+                self._end_chunks()
+                log_done(stats, len(all_ids))
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
+                return
 
     return Handler
 
