@@ -777,7 +777,7 @@ struct QgbEngine {
                           const QgbTensorEntry& k_norm, const QgbTensorEntry& o_proj,
                           const KvCacheQ4& kv,
                           id<MTLBuffer> x_f32, id<MTLBuffer> x_h16,
-                          uint32_t T, uint32_t cur_past) {
+                          uint32_t T, uint32_t cur_past, bool kv_only = false) {
         encode_linear(enc, qkv_proj, x_h16, 0, buf_proj, 0, nil, 0, T, false);
 
         AttnPrepParams ap{
@@ -786,15 +786,6 @@ struct QgbEngine {
             cfg.head_dim, cfg.rotary_dim,
             cfg.rms_norm_eps, cfg.rope_theta
         };
-        [enc setComputePipelineState:pso_attn_prep_q];
-        [enc setBuffer:buf_proj offset:0 atIndex:0];
-        bind_weight(enc, q_norm.offset, 1);
-        [enc setBuffer:buf_Q offset:0 atIndex:2];
-        [enc setBuffer:buf_gate_h16 offset:0 atIndex:3];
-        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
         [enc setComputePipelineState:pso_attn_prep_kv_q4];
         [enc setBuffer:buf_proj offset:0 atIndex:0];
         bind_weight(enc, k_norm.offset, 1);
@@ -804,6 +795,18 @@ struct QgbEngine {
         [enc setBuffer:kv.v_sb offset:0 atIndex:5];
         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, T, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        // MTP refresh only needs the new keys and values for future steps.
+        if (kv_only) return;
+
+        [enc setComputePipelineState:pso_attn_prep_q];
+        [enc setBuffer:buf_proj offset:0 atIndex:0];
+        bind_weight(enc, q_norm.offset, 1);
+        [enc setBuffer:buf_Q offset:0 atIndex:2];
+        [enc setBuffer:buf_gate_h16 offset:0 atIndex:3];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         if (T <= kMaxVerify) {
@@ -1180,7 +1183,11 @@ struct QgbEngine {
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
             encode_full_attn(enc, mtp.qkv_proj, mtp.q_norm, mtp.k_norm, mtp.o_proj,
-                             mtp_kv_cache, buf_mtp_x, buf_x_h16, T, mtp_past_len);
+                             mtp_kv_cache, buf_mtp_x, buf_x_h16, T, mtp_past_len, !emit_draft);
+            if (!emit_draft) {
+                mtp_past_len += T;
+                break;
+            }
 
             {
                 RmsNormParams rp{T, D, cfg.rms_norm_eps, 0};
