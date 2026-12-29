@@ -1418,7 +1418,7 @@ kernel void mtp_pre_fc_concat_f16(
     device const uint8_t*     W_emb_q  [[buffer(0)]],
     device const half2*       W_emb_sb [[buffer(1)]],
     device const int32_t*     tok_ids  [[buffer(2)]],
-    device const float*       h_trunk  [[buffer(3)]],
+    device const half*        h_trunk  [[buffer(3)]],
     device const float*       w_enorm  [[buffer(4)]],
     device const float*       w_hnorm  [[buffer(5)]],
     device half*              out_h16  [[buffer(6)]],
@@ -1431,11 +1431,14 @@ kernel void mtp_pre_fc_concat_f16(
     if (t >= p.T) return;
 
     uint tok = uint(tok_ids[t]);
-    device const float* h_row = h_trunk + (ulong)t * p.D;
+    device const half* h_row = h_trunk + (ulong)t * p.D;
     device half* y_row = out_h16 + (ulong)t * (2 * p.D);
 
+    float ev_r[16];
+    half  hv_r[16];
     float e_sq = 0.0f, h_sq = 0.0f;
-    for (uint d = tid; d < p.D; d += tpg) {
+    uint idx = 0;
+    for (uint d = tid; d < p.D; d += tpg, ++idx) {
         uint blk = d >> 5;
         uint sub = d & 31;
         uint byte_idx = (sub < 16) ? sub : (sub - 16);
@@ -1443,7 +1446,9 @@ kernel void mtp_pre_fc_concat_f16(
         uint q = (sub < 16) ? (packed & 0x0Fu) : (packed >> 4);
         half2 sb = W_emb_sb[(ulong)tok * p.n_grp64 + (d >> 6)];
         float ev = float(q) * float(sb.x) + float(sb.y);
-        float hv = h_row[d];
+        half hh = h_row[d];
+        float hv = float(hh);
+        if (idx < 16) { ev_r[idx] = ev; hv_r[idx] = hh; }
         e_sq += ev * ev;
         h_sq += hv * hv;
     }
@@ -1468,16 +1473,24 @@ kernel void mtp_pre_fc_concat_f16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_e = tg_e[0], inv_h = tg_h[0];
 
-    for (uint d = tid; d < p.D; d += tpg) {
-        uint blk = d >> 5;
-        uint sub = d & 31;
-        uint byte_idx = (sub < 16) ? sub : (sub - 16);
-        uint8_t packed = W_emb_q[((ulong)tok * p.n_blk32 + blk) * 16 + byte_idx];
-        uint q = (sub < 16) ? (packed & 0x0Fu) : (packed >> 4);
-        half2 sb = W_emb_sb[(ulong)tok * p.n_grp64 + (d >> 6)];
-        float ev = float(q) * float(sb.x) + float(sb.y);
+    idx = 0;
+    for (uint d = tid; d < p.D; d += tpg, ++idx) {
+        float ev, hv;
+        if (idx < 16) {
+            ev = ev_r[idx];
+            hv = float(hv_r[idx]);
+        } else {
+            uint blk = d >> 5;
+            uint sub = d & 31;
+            uint byte_idx = (sub < 16) ? sub : (sub - 16);
+            uint8_t packed = W_emb_q[((ulong)tok * p.n_blk32 + blk) * 16 + byte_idx];
+            uint q = (sub < 16) ? (packed & 0x0Fu) : (packed >> 4);
+            half2 sb = W_emb_sb[(ulong)tok * p.n_grp64 + (d >> 6)];
+            ev = float(q) * float(sb.x) + float(sb.y);
+            hv = float(h_row[d]);
+        }
         y_row[d]       = half(ev * inv_e * w_enorm[d]);
-        y_row[p.D + d] = half(h_row[d] * inv_h * w_hnorm[d]);
+        y_row[p.D + d] = half(hv * inv_h * w_hnorm[d]);
     }
 }
 
@@ -1689,17 +1702,17 @@ kernel void topk8_softmax_f32_rows(
 }
 
 // Complete the 256 partial maxima with the CPU's lowest-index tie break.
-// The next greedy MTP step consumes the normalized hidden vector as float.
+// The next greedy MTP step consumes the normalized hidden vector in native FP16.
 kernel void mtp_greedy_next(
     device const float* scores [[buffer(0)]],
     device const uint* indices [[buffer(1)]],
     device int* tokens [[buffer(2)]],
     device const half* hidden [[buffer(3)]],
-    device float* next_hidden [[buffer(4)]],
+    device half* next_hidden [[buffer(4)]],
     constant uint4& p [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    for (uint i = tid; i < p.x; i += 256) next_hidden[i] = float(hidden[i]);
+    for (uint i = tid; i < p.x; i += 256) next_hidden[i] = hidden[i];
     threadgroup float values[8];
     threadgroup uint ids[8];
     float v = scores[tid];

@@ -291,7 +291,7 @@ struct QgbEngine {
         std::vector<int32_t> tokens;
         uint32_t past_len = 0;
         uint32_t mtp_past_len = 0;
-        std::vector<float> last_h;
+        std::vector<uint16_t> last_h;
         int32_t next_tok = -1;
         std::vector<std::vector<float>> conv3; // 24 x (3 * 8192)
         std::vector<std::vector<float>> ssm;   // 24 x (32 * 128 * 128)
@@ -520,10 +520,10 @@ struct QgbEngine {
         buf_ids          = mkbuf((size_t)max_batch * sizeof(int32_t));
         buf_x            = mkbuf((size_t)max_batch * D * sizeof(float));
         buf_x_h16        = mkbuf((size_t)max_batch * D * sizeof(uint16_t));
-        buf_h_norm       = mkbuf((size_t)max_batch * D * sizeof(float));
+        buf_h_norm       = mkbuf((size_t)max_batch * D * sizeof(uint16_t));
         buf_mtp_in       = mkbuf((size_t)max_batch * 2 * D * sizeof(uint16_t));
         buf_mtp_x        = mkbuf((size_t)max_batch * D * sizeof(float));
-        buf_last_h       = mkbuf((size_t)D * sizeof(float));
+        buf_last_h       = mkbuf((size_t)D * sizeof(uint16_t));
         buf_proj         = mkbuf((size_t)max_batch * max_proj * sizeof(float));
         buf_Q            = mkbuf((size_t)max_batch * 4096 * sizeof(float));
         buf_K            = mkbuf((size_t)max_batch * 2048 * sizeof(float));
@@ -626,7 +626,7 @@ struct QgbEngine {
         ck.mtp_past_len = mtp_past_len;
         ck.next_tok = live_next_tok;
         ck.last_h.resize(cfg.hidden_size);
-        std::memcpy(ck.last_h.data(), buf_last_h.contents, cfg.hidden_size * sizeof(float));
+        std::memcpy(ck.last_h.data(), buf_last_h.contents, cfg.hidden_size * sizeof(uint16_t));
         ck.conv3.resize(conv_hists.size());
         ck.ssm.resize(ssm_states.size());
         for (size_t i = 0; i < conv_hists.size(); ++i) {
@@ -649,7 +649,7 @@ struct QgbEngine {
         live_next_tok = ck.next_tok;
         rs_pend = 0;
         pend_slot = 0;
-        std::memcpy(buf_last_h.contents, ck.last_h.data(), cfg.hidden_size * sizeof(float));
+        std::memcpy(buf_last_h.contents, ck.last_h.data(), cfg.hidden_size * sizeof(uint16_t));
         for (size_t i = 0; i < conv_hists.size(); ++i) {
             std::memcpy(conv_hists[i].contents, ck.conv3[i].data(), 3 * 8192 * sizeof(float));
             std::memcpy(ssm_states[i].contents, ck.ssm[i].data(), 32 * 128 * 128 * sizeof(float));
@@ -1152,12 +1152,6 @@ struct QgbEngine {
             rs_pend = 0;
         }
 
-        if (mtp.loaded) {
-            const __fp16* src_h = static_cast<const __fp16*>(buf_x_h16.contents);
-            float* dst_h = static_cast<float*>(buf_h_norm.contents);
-            for (size_t idx = 0; idx < (size_t)T * D; ++idx) dst_h[idx] = (float)src_h[idx];
-        }
-
         out_argmax.clear();
         if (out_dists) out_dists->clear();
         if (n_logits > 0) {
@@ -1185,8 +1179,8 @@ struct QgbEngine {
         return true;
     }
 
-    int32_t forward_mtp_step(const int32_t* next_toks, const float* h_inputs, uint32_t T,
-                             bool emit_draft, uint32_t n_shortlist, float* h_out_last = nullptr,
+    int32_t forward_mtp_step(const int32_t* next_toks, const uint16_t* h_inputs, uint32_t T,
+                             bool emit_draft, uint32_t n_shortlist, uint16_t* h_out_last = nullptr,
                              const SamplingParams* samp = nullptr, SparseDist* out_dist = nullptr,
                              std::mt19937_64* rng = nullptr, double* out_gpu_ms = nullptr,
                              int32_t* chain = nullptr, uint32_t count = 1) {
@@ -1198,7 +1192,9 @@ struct QgbEngine {
         uint32_t D = cfg.hidden_size;
         uint32_t inter = cfg.intermediate_size;
         std::memcpy(buf_ids.contents, next_toks, T * sizeof(int32_t));
-        std::memcpy(buf_mtp_x.contents, h_inputs, (size_t)T * D * sizeof(float));
+        if (h_inputs && h_inputs != static_cast<const uint16_t*>(buf_h_norm.contents)) {
+            std::memcpy(buf_h_norm.contents, h_inputs, (size_t)T * D * sizeof(uint16_t));
+        }
 
         bool use_sampling = (samp != nullptr && samp->temp > 0.0f && out_dist != nullptr && rng != nullptr);
 
@@ -1211,11 +1207,12 @@ struct QgbEngine {
             // 1. Pre-FC zero-centered norms + concat [e_norm, h_norm] -> buf_mtp_in [T, 2*D] F16
             {
                 MtpConcatParams mp{T, D, D / 32, D / 64, cfg.rms_norm_eps};
+                id<MTLBuffer> h_src = (step == 0 && h_inputs == nullptr) ? buf_x_h16 : buf_h_norm;
                 [enc setComputePipelineState:pso_mtp_concat];
                 bind_weight(enc, embed_tokens.offset, 0);
                 bind_weight(enc, embed_tokens.sb_offset, 1);
                 [enc setBuffer:buf_ids offset:step ? (step - 1) * sizeof(int32_t) : 0 atIndex:2];
-                [enc setBuffer:buf_mtp_x offset:0 atIndex:3];
+                [enc setBuffer:h_src offset:0 atIndex:3];
                 bind_weight(enc, mtp.pre_fc_norm_emb.offset, 4);
                 bind_weight(enc, mtp.pre_fc_norm_hid.offset, 5);
                 [enc setBuffer:buf_mtp_in offset:0 atIndex:6];
@@ -1322,13 +1319,13 @@ struct QgbEngine {
             if (chain) {
                 // Reuse the input token buffer after the first concat. The next
                 // decoder reads only the token at the preceding step.
-                uint32_t params[] = {D, use_short ? n_shortlist : 0, kSpecStart, step};
+                uint32_t params[] = {(step + 1 < count) ? D : 0u, use_short ? n_shortlist : 0, kSpecStart, step};
                 [enc setComputePipelineState:pso_chain];
                 [enc setBuffer:buf_arg_val offset:0 atIndex:0];
                 [enc setBuffer:buf_arg_idx offset:0 atIndex:1];
                 [enc setBuffer:buf_ids offset:0 atIndex:2];
                 [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
-                [enc setBuffer:buf_mtp_x offset:0 atIndex:4];
+                [enc setBuffer:buf_h_norm offset:0 atIndex:4];
                 [enc setBytes:params length:sizeof(params) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
@@ -1357,8 +1354,7 @@ struct QgbEngine {
         if (!emit_draft) return -1;
 
         if (h_out_last) {
-            const __fp16* src_h = static_cast<const __fp16*>(buf_x_h16.contents);
-            for (uint32_t d = 0; d < D; ++d) h_out_last[d] = (float)src_h[d];
+            std::memcpy(h_out_last, buf_x_h16.contents, (size_t)D * sizeof(uint16_t));
         }
 
         if (use_sampling) {
@@ -1380,7 +1376,7 @@ struct QgbEngine {
     }
 
     // Drain any pending MTP refresh queue in chunks of <= max_batch (P0 #4 fix!)
-    void drain_mtp_refresh(std::vector<int32_t>& refresh_toks, std::vector<float>& refresh_h,
+    void drain_mtp_refresh(std::vector<int32_t>& refresh_toks, std::vector<uint16_t>& refresh_h,
                            bool leave_last_chunk, double* acc_ms = nullptr) {
         if (!mtp.loaded || refresh_toks.empty()) return;
         uint32_t D = cfg.hidden_size;
@@ -1464,10 +1460,10 @@ struct QgbEngine {
             std::vector<int32_t> argmax;
             std::vector<SparseDist> dists;
             uint32_t D = cfg.hidden_size;
-            std::vector<float> prev_h;
+            std::vector<uint16_t> prev_h;
             if (mtp.loaded && past_len > 0) {
                 prev_h.resize(D);
-                std::memcpy(prev_h.data(), buf_last_h.contents, D * sizeof(float));
+                std::memcpy(prev_h.data(), buf_last_h.contents, D * sizeof(uint16_t));
             }
             size_t pos = s_beg;
             while (pos < s_end) {
@@ -1480,23 +1476,31 @@ struct QgbEngine {
                 if (!ok) return;
                 total_ms += ms;
                 if (mtp.loaded) {
-                    const float* h_chunk = static_cast<const float*>(buf_h_norm.contents);
+                    const uint16_t* h_chunk = static_cast<const uint16_t*>(buf_x_h16.contents);
+                    std::vector<uint16_t> next_prev_h(h_chunk + (size_t)(chunk - 1) * D,
+                                                      h_chunk + (size_t)chunk * D);
                     if (!prev_h.empty()) {
+                        uint16_t* dst = static_cast<uint16_t*>(buf_h_norm.contents);
+                        std::memcpy(dst, prev_h.data(), (size_t)D * sizeof(uint16_t));
+                        if (chunk > 1) {
+                            std::memcpy(dst + D, h_chunk, (size_t)(chunk - 1) * D * sizeof(uint16_t));
+                        }
                         double mms = 0.0;
-                        forward_mtp_step(&prompt[pos], prev_h.data(), 1, false, 0, nullptr, nullptr, nullptr, nullptr, &mms);
+                        forward_mtp_step(prompt.data() + pos, dst, chunk, false, 0,
+                                         nullptr, nullptr, nullptr, nullptr, &mms);
+                        total_ms += mms;
+                    } else if (chunk > 1) {
+                        double mms = 0.0;
+                        forward_mtp_step(prompt.data() + pos + 1, nullptr, chunk - 1, false, 0,
+                                         nullptr, nullptr, nullptr, nullptr, &mms);
                         total_ms += mms;
                     }
-                    if (chunk > 1) {
-                        double mms = 0.0;
-                        forward_mtp_step(prompt.data() + pos + 1, h_chunk, chunk - 1, false, 0, nullptr, nullptr, nullptr, nullptr, &mms);
-                        total_ms += mms;
-                    }
-                    prev_h.assign(h_chunk + (size_t)(chunk - 1) * D, h_chunk + (size_t)chunk * D);
+                    prev_h = std::move(next_prev_h);
                 }
                 pos += chunk;
             }
             if (mtp.loaded && !prev_h.empty()) {
-                std::memcpy(buf_last_h.contents, prev_h.data(), D * sizeof(float));
+                std::memcpy(buf_last_h.contents, prev_h.data(), D * sizeof(uint16_t));
             }
             live_tokens.insert(live_tokens.end(), prompt.begin() + s_beg, prompt.begin() + s_end);
             if (need_logit) {
@@ -1596,12 +1600,12 @@ struct QgbEngine {
         full_hist.push_back(first_tok);
 
         int32_t cur_tok = first_tok;
-        std::vector<float> h_buf(D, 0.0f);
-        if (mtp.loaded) std::memcpy(h_buf.data(), buf_last_h.contents, D * sizeof(float));
-        std::vector<float> h_chain(D, 0.0f);
+        std::vector<uint16_t> h_buf(D, 0);
+        if (mtp.loaded) std::memcpy(h_buf.data(), buf_last_h.contents, D * sizeof(uint16_t));
+        std::vector<uint16_t> h_chain(D, 0);
 
         std::vector<int32_t> refresh_toks;
-        std::vector<float> refresh_h;
+        std::vector<uint16_t> refresh_h;
 
         auto tw0 = std::chrono::steady_clock::now();
         std::vector<int32_t> verify_in(kMaxVerify);
@@ -1777,13 +1781,13 @@ struct QgbEngine {
                     refresh_toks.push_back(cur_tok);
                     refresh_h.insert(refresh_h.end(), h_buf.begin(), h_buf.end());
                 }
-                const float* trunk_h = static_cast<const float*>(buf_h_norm.contents);
+                const uint16_t* trunk_h = static_cast<const uint16_t*>(buf_x_h16.contents);
                 for (uint32_t a = 0; a < n_acc; ++a) {
                     refresh_toks.push_back(drafts[a]);
                     refresh_h.insert(refresh_h.end(), trunk_h + (size_t)a * D, trunk_h + (size_t)(a + 1) * D);
                 }
                 if (!hit_eos) {
-                    std::memcpy(h_buf.data(), trunk_h + (size_t)n_acc * D, D * sizeof(float));
+                    std::memcpy(h_buf.data(), trunk_h + (size_t)n_acc * D, D * sizeof(uint16_t));
                 }
             }
             if (!hit_eos) cur_tok = next_tok;
@@ -1792,7 +1796,7 @@ struct QgbEngine {
         }
 
         if (mtp.loaded) {
-            std::memcpy(buf_last_h.contents, h_buf.data(), D * sizeof(float));
+            std::memcpy(buf_last_h.contents, h_buf.data(), D * sizeof(uint16_t));
             drain_mtp_refresh(refresh_toks, refresh_h, /*leave_last_chunk=*/false);
         }
         flush_pending();
