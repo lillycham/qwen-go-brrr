@@ -454,44 +454,32 @@ kernel void q4_g64_split_gemm_prefill(
     uint xk_loc = (lid & 1) << 5; // 0 or 32 (32 halfs/thread)
     uint wn_loc = lid >> 1;       // 0..63
     uint w_blk  = lid & 1;        // 0 or 1 (32-weight sub-block within 64-weight group)
-    uint grow   = n0 + wn_loc;
-    bool w_ok   = (grow < p.N);
-    uint gm     = m0 + xm_loc;
-    bool x_ok   = (gm < p.M);
+    // Only valid output rows reach Y. Duplicate the boundary for partial tiles.
+    uint grow = min(n0 + wn_loc, p.N - 1);
+    uint gm = min(m0 + xm_loc, p.M - 1);
 
     for (uint g = 0; g < n_grp64; ++g) {
         uint kb = g << 6;
 
         threadgroup half4* dx = (threadgroup half4*)(&sh_X[xm_loc][xk_loc]);
-        if (x_ok) {
-            device const half4* xp = (device const half4*)(X + (ulong)gm * p.K + kb + xk_loc);
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) dx[c] = xp[c];
-        } else {
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) dx[c] = half4(0.0h);
-        }
+        device const half4* xp = (device const half4*)(X + (ulong)gm * p.K + kb + xk_loc);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) dx[c] = xp[c];
 
         uint w_koff = w_blk * 32;
-        if (w_ok) {
-            device const uchar4* wp = (device const uchar4*)(W_q + ((ulong)grow * n_grp64 + g) * 32 + w_blk * 16);
-            uchar4 c0 = wp[0], c1 = wp[1], c2 = wp[2], c3 = wp[3];
-            half2 sb = W_sb[(ulong)grow * n_grp64 + g];
-            half4 s4 = half4(sb.x);
-            half4 b4 = half4(sb.y);
-            *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 0])  = fma(half4(c0 & 0x0Fu), s4, b4);
-            *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 4])  = fma(half4(c1 & 0x0Fu), s4, b4);
-            *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 8])  = fma(half4(c2 & 0x0Fu), s4, b4);
-            *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 12]) = fma(half4(c3 & 0x0Fu), s4, b4);
-            *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 16]) = fma(half4(c0 >> 4),    s4, b4);
-            *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 20]) = fma(half4(c1 >> 4),    s4, b4);
-            *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 24]) = fma(half4(c2 >> 4),    s4, b4);
-            *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 28]) = fma(half4(c3 >> 4),    s4, b4);
-        } else {
-            threadgroup half4* dw = (threadgroup half4*)(&sh_W[wn_loc][w_koff]);
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) dw[c] = half4(0.0h);
-        }
+        device const uchar4* wp = (device const uchar4*)(W_q + ((ulong)grow * n_grp64 + g) * 32 + w_blk * 16);
+        uchar4 c0 = wp[0], c1 = wp[1], c2 = wp[2], c3 = wp[3];
+        half2 sb = W_sb[(ulong)grow * n_grp64 + g];
+        half4 s4 = half4(sb.x);
+        half4 b4 = half4(sb.y);
+        *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 0])  = fma(half4(c0 & 0x0Fu), s4, b4);
+        *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 4])  = fma(half4(c1 & 0x0Fu), s4, b4);
+        *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 8])  = fma(half4(c2 & 0x0Fu), s4, b4);
+        *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 12]) = fma(half4(c3 & 0x0Fu), s4, b4);
+        *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 16]) = fma(half4(c0 >> 4),    s4, b4);
+        *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 20]) = fma(half4(c1 >> 4),    s4, b4);
+        *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 24]) = fma(half4(c2 >> 4),    s4, b4);
+        *(threadgroup half4*)(&sh_W[wn_loc][w_koff + 28]) = fma(half4(c3 >> 4),    s4, b4);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
