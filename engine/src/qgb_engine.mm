@@ -323,7 +323,9 @@ struct QgbEngine {
         device = MTLCreateSystemDefaultDevice();
         if (!device) return false;
         // M1 benefits from a wider tile. Keep the smaller register footprint on M4.
-        if ([device supportsFamily:MTLGPUFamilyApple7] && ![device supportsFamily:MTLGPUFamilyApple8]) {
+        const bool is_apple7 = [device supportsFamily:MTLGPUFamilyApple7] &&
+                               ![device supportsFamily:MTLGPUFamilyApple8];
+        if (is_apple7) {
             thin_tiles = 6;
             chain_greedy = true;
         }
@@ -375,7 +377,11 @@ struct QgbEngine {
         mapped_len = ((size_t)st.st_size + page_sz - 1) & ~(page_sz - 1);
         mapped = mmap(nullptr, mapped_len, PROT_READ, MAP_PRIVATE, fd, 0);
         if (mapped == MAP_FAILED) return false;
-        madvise(mapped, mapped_len, MADV_WILLNEED);
+        // On the 8 GB M1 a >3 GiB WILLNEED readahead burst (9B) is the load-time
+        // memory-pressure peak that can push macOS into swap; fault on demand
+        // instead. Warmups absorb first touch; smaller mappings keep WILLNEED.
+        if (is_apple7 && mapped_len > (3ULL << 30)) madvise(mapped, mapped_len, MADV_RANDOM);
+        else madvise(mapped, mapped_len, MADV_WILLNEED);
 
         if (st.st_size < (off_t)sizeof(QgbHeader)) return false;
 
