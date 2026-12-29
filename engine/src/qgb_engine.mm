@@ -16,7 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -31,7 +33,6 @@ struct RmsNormParams    { uint32_t T, D; float eps; uint32_t add_residual; };
 struct LinearParams     { uint32_t N, K, M, add_residual; };
 struct ConvReplayParams { uint32_t T, conv_dim, qkvzba_stride, n_rep, keep; };
 struct GdnGateParams    { uint32_t T, H_k, H_v, qkvzba_stride; };
-struct GdnParams        { uint32_t T, H_k, H_v; };
 struct GdnReplayParams  { uint32_t T, H_k, H_v, n_rep, keep; };
 struct GatedNormParams  { uint32_t T, H_v, qkvzba_stride; float eps; };
 struct AttnPrepParams {
@@ -49,9 +50,78 @@ struct SplitKvParams {
 struct SwiGluParams     { uint32_t T, inter; };
 struct MtpConcatParams  { uint32_t T, D, n_blk32, n_grp64; float eps; };
 struct ShortlistParams  { uint32_t n_short, spec_start, spec_count, K; };
+struct TopKParams       { uint32_t V; float inv_temp; };
 
+static constexpr uint32_t kMaxDraft = 7;
+static constexpr uint32_t kMaxVerify = kMaxDraft + 1; // 8
 static constexpr uint32_t kMaxPend = 16;
-static constexpr uint32_t kSplitKvSplits = 32;
+static constexpr uint32_t kMaxShortlist = 65536;
+static constexpr uint32_t kSplitKvMaxSplits = 32;
+static constexpr uint32_t kSpecStart = 248044;
+static constexpr uint32_t kSpecCount = 32;
+static_assert(kMaxVerify <= 8 && kMaxVerify <= kMaxPend, "verify buffer bounds");
+
+inline bool is_eos_tok(int32_t tok) {
+    return tok == 248046 || tok == 248044; // <|im_end|> or <|endoftext|>
+}
+
+struct SamplingParams {
+    float    temp  = 0.0f;  // <= 0 => greedy
+    float    top_p = 1.0f;  // (0, 1]
+    uint32_t top_k = 0;     // 0 => disabled (uses exact full-vocab Z + top-256)
+    uint64_t seed  = 42;
+};
+
+// Sparse normalized probability distribution over <= 256 candidate tokens
+struct SparseDist {
+    std::vector<std::pair<int32_t, float>> items; // sorted descending by prob
+    bool is_point_mass = false;
+    int32_t point_tok = -1;
+
+    float prob_of(int32_t tok) const {
+        if (is_point_mass) return (tok == point_tok) ? 1.0f : 0.0f;
+        for (const auto& kv : items) {
+            if (kv.first == tok) return kv.second;
+        }
+        return 0.0f;
+    }
+
+    int32_t sample(std::mt19937_64& rng) const {
+        if (is_point_mass) return point_tok;
+        if (items.empty()) return 0;
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        double u = u01(rng);
+        double acc = 0.0;
+        for (const auto& kv : items) {
+            acc += (double)kv.second;
+            if (u <= acc) return kv.first;
+        }
+        return items.back().first;
+    }
+
+    // Sample from exact Leviathan residual distribution: r(x) \propto max(0, p(x) - q(x))
+    static int32_t sample_residual(const SparseDist& p, const SparseDist& q, std::mt19937_64& rng) {
+        std::vector<std::pair<int32_t, double>> res;
+        res.reserve(p.items.size());
+        double total = 0.0;
+        for (const auto& kv : p.items) {
+            double diff = (double)kv.second - (double)q.prob_of(kv.first);
+            if (diff > 0.0) {
+                res.emplace_back(kv.first, diff);
+                total += diff;
+            }
+        }
+        if (total <= 1e-12) return p.sample(rng);
+        std::uniform_real_distribution<double> u01(0.0, total);
+        double u = u01(rng);
+        double acc = 0.0;
+        for (const auto& kv : res) {
+            acc += kv.second;
+            if (u <= acc) return kv.first;
+        }
+        return res.back().first;
+    }
+};
 
 struct LayerWeights {
     bool is_full = false;
@@ -68,10 +138,19 @@ struct MtpWeights {
     QgbTensorEntry qkv_proj, o_proj, gate_up_proj, down_proj;
 };
 
+// Per-token Q4_g64 KV cache for one full-attention layer (1,152 B/token/layer -> 10.125 KiB/tok across 9 layers!)
+struct KvCacheQ4 {
+    id<MTLBuffer> k_q  = nil; // [H_kv, max_seq, 128] uint8
+    id<MTLBuffer> k_sb = nil; // [H_kv, max_seq, 4]   half2
+    id<MTLBuffer> v_q  = nil; // [H_kv, max_seq, 128] uint8
+    id<MTLBuffer> v_sb = nil; // [H_kv, max_seq, 4]   half2
+};
+
 struct QgbEngine {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
+    bool is_apple9 = false;
 
     // Pipelines
     id<MTLComputePipelineState> pso_embed = nil;
@@ -82,20 +161,16 @@ struct QgbEngine {
     id<MTLComputePipelineState> pso_conv1d_rep = nil;
     id<MTLComputePipelineState> pso_qk_l2 = nil;
     id<MTLComputePipelineState> pso_gates = nil;
-    id<MTLComputePipelineState> pso_gdn_seq = nil;
     id<MTLComputePipelineState> pso_gdn_rep = nil;
-    id<MTLComputePipelineState> pso_gdn_wy_prep = nil;
-    id<MTLComputePipelineState> pso_gdn_wy_rec = nil;
     id<MTLComputePipelineState> pso_gated_norm = nil;
     id<MTLComputePipelineState> pso_attn_prep_q = nil;
-    id<MTLComputePipelineState> pso_attn_prep_kv = nil;
-    id<MTLComputePipelineState> pso_attn_gqa = nil;
-    id<MTLComputePipelineState> pso_fa_prefill = nil;
-    id<MTLComputePipelineState> pso_splitkv_1 = nil;
+    id<MTLComputePipelineState> pso_attn_prep_kv_q4 = nil;
+    id<MTLComputePipelineState> pso_fa_prefill_q4 = nil;
+    id<MTLComputePipelineState> pso_splitkv_q4_1 = nil;
     id<MTLComputePipelineState> pso_splitkv_2 = nil;
     id<MTLComputePipelineState> pso_swiglu = nil;
-    id<MTLComputePipelineState> pso_argmax1 = nil;
     id<MTLComputePipelineState> pso_argmax_rows = nil;
+    id<MTLComputePipelineState> pso_topk8_softmax = nil;
     id<MTLComputePipelineState> pso_mtp_concat = nil;
     id<MTLComputePipelineState> pso_shortlist_k1 = nil;
 
@@ -107,66 +182,56 @@ struct QgbEngine {
 
     QgbConfig cfg{};
     QgbTensorEntry embed_tokens{};
+    QgbTensorEntry lm_head{};
     QgbTensorEntry final_norm{};
     std::vector<LayerWeights> layers;
     MtpWeights mtp{};
 
     uint32_t max_seq = 8192;
-    uint32_t max_batch = 256;
+    uint32_t max_batch = 512;
     uint32_t past_len = 0;
-    uint32_t rs_pend = 0;       // uncommitted DeltaNet/conv tokens from last verify step
+    uint32_t rs_pend = 0;
     uint32_t mtp_past_len = 0;
 
-    // Recurrent & KV state buffers (24 DeltaNet, 8 Full Attn, 1 MTP Full Attn)
+    // Recurrent & Q4_g64 KV state buffers (24 DeltaNet, 8 Full Attn, 1 MTP Full Attn)
     std::vector<id<MTLBuffer>> conv_hists;   // 24 x [3 + kMaxPend, 8192] F32
     std::vector<id<MTLBuffer>> ssm_states;   // 24 x [32, 128, 128] F32
-    // Double-buffered pending replay inputs (read from prev_idx, write new to cur_idx -> zero race!)
     std::vector<id<MTLBuffer>> pend_K[2], pend_V[2], pend_G[2], pend_B[2];
     int pend_slot = 0;
 
-    std::vector<id<MTLBuffer>> k_caches;     // 8 x [4, max_seq, 256] F16
-    std::vector<id<MTLBuffer>> v_caches;     // 8 x [4, max_seq, 256] F16
-    id<MTLBuffer> mtp_k_cache = nil;         // [4, max_seq, 256] F16
-    id<MTLBuffer> mtp_v_cache = nil;         // [4, max_seq, 256] F16
+    std::vector<KvCacheQ4> kv_caches;        // 8 layers
+    KvCacheQ4 mtp_kv_cache{};                // 1 layer
     std::vector<int> layer_to_sub_idx;
 
     // Scratch buffers
     id<MTLBuffer> buf_ids = nil;
-    id<MTLBuffer> buf_x = nil;         // [max_batch, D] F32
-    id<MTLBuffer> buf_x_h16 = nil;     // [max_batch, D] F16
-    id<MTLBuffer> buf_h_norm = nil;    // [max_batch, D] F32 (post-final-norm trunk hidden states for MTP!)
-    id<MTLBuffer> buf_mtp_in = nil;    // [max_batch, 2*D] F16 (concat [e_norm, h_norm])
-    id<MTLBuffer> buf_mtp_x = nil;     // [max_batch, D] F32
-    id<MTLBuffer> buf_mtp_h = nil;     // [2, D] F32 (ping-pong chained MTP hidden state)
-    id<MTLBuffer> buf_proj = nil;      // [max_batch, 18432] F32
-    id<MTLBuffer> buf_Q = nil;         // [max_batch, 4096] F32
-    id<MTLBuffer> buf_K = nil;         // [max_batch, 2048] F32
-    id<MTLBuffer> buf_V = nil;         // [max_batch, 4096] F32
-    id<MTLBuffer> buf_G = nil;         // [max_batch, 32] F32
-    id<MTLBuffer> buf_B = nil;         // [max_batch, 32] F32
-    id<MTLBuffer> buf_O = nil;         // [max_batch, 4096] F32
-    id<MTLBuffer> buf_mid_h16 = nil;   // [max_batch, 9216] F16
-    id<MTLBuffer> buf_gate_h16 = nil;  // [max_batch, 4096] F16
-    id<MTLBuffer> buf_logits = nil;    // [8, vocab_size] F32
-    id<MTLBuffer> buf_short_logits = nil; // [65568] F32
-    id<MTLBuffer> buf_arg_val = nil;   // [8, 256] F32
-    id<MTLBuffer> buf_arg_idx = nil;   // [8, 256] U32
+    id<MTLBuffer> buf_x = nil;
+    id<MTLBuffer> buf_x_h16 = nil;
+    id<MTLBuffer> buf_h_norm = nil;
+    id<MTLBuffer> buf_mtp_in = nil;
+    id<MTLBuffer> buf_mtp_x = nil;
+    id<MTLBuffer> buf_last_h = nil;
+    id<MTLBuffer> buf_proj = nil;
+    id<MTLBuffer> buf_Q = nil;
+    id<MTLBuffer> buf_K = nil;
+    id<MTLBuffer> buf_V = nil;
+    id<MTLBuffer> buf_G = nil;
+    id<MTLBuffer> buf_B = nil;
+    id<MTLBuffer> buf_O = nil;
+    id<MTLBuffer> buf_mid_h16 = nil;
+    id<MTLBuffer> buf_gate_h16 = nil;
+    id<MTLBuffer> buf_logits = nil;          // [8, vocab_size] F32
+    id<MTLBuffer> buf_short_logits = nil;    // [65568] F32
+    id<MTLBuffer> buf_arg_val = nil;         // [8, 256] F32
+    id<MTLBuffer> buf_arg_idx = nil;         // [8, 256] U32
+    id<MTLBuffer> buf_arg_ml  = nil;         // [8, 32]  float2 (m_tg, l_tg)
 
     // Split-KV scratch (for T <= 8 decode/verify)
-    id<MTLBuffer> buf_skv_m = nil;     // [8, 16, 32] F32
-    id<MTLBuffer> buf_skv_l = nil;     // [8, 16, 32] F32
-    id<MTLBuffer> buf_skv_o = nil;     // [8, 16, 32, 256] F32
+    id<MTLBuffer> buf_skv_m = nil;           // [8, 16, 32] F32
+    id<MTLBuffer> buf_skv_l = nil;           // [8, 16, 32] F32
+    id<MTLBuffer> buf_skv_o = nil;           // [8, 16, 32, 256] F32
 
-    // Chunkwise WY scratch
-    id<MTLBuffer> buf_wy_W = nil;
-    id<MTLBuffer> buf_wy_U = nil;
-    id<MTLBuffer> buf_wy_L = nil;
-    id<MTLBuffer> buf_wy_Gam = nil;
-
-    // Last trunk post-final-norm hidden state [D] (for MTP step 0)
-    id<MTLBuffer> buf_last_h = nil;
-
-    // Lightweight Pre-<think> Recurrent Prefix Checkpoints (~49.1 MiB each; KV trims in O(1)!)
+    // Lightweight Pre-<think> Recurrent Prefix Checkpoints (~49.1 MiB each; strictly pruned vs live_tokens!)
     struct RecurrentCheckpoint {
         std::vector<int32_t> tokens;
         uint32_t past_len = 0;
@@ -197,11 +262,12 @@ struct QgbEngine {
 
     bool init(const std::string& qgb_path, const std::string& shader_path,
               uint32_t max_seq_in, uint32_t max_batch_in) {
-        max_seq = max_seq_in;
-        max_batch = max_batch_in;
+        max_seq = std::max<uint32_t>(64, max_seq_in);
+        max_batch = std::max<uint32_t>(16, max_batch_in);
 
         device = MTLCreateSystemDefaultDevice();
         if (!device) return false;
+        is_apple9 = [device supportsFamily:MTLGPUFamilyApple9];
         queue = [device newCommandQueue];
 
         std::ifstream sf(shader_path);
@@ -209,38 +275,35 @@ struct QgbEngine {
         std::string msl_src((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
         NSError* err = nil;
         MTLCompileOptions* opts = [MTLCompileOptions new];
-        if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeFast;
+        // P1 #6 fix: Relaxed math mode preserves -INFINITY/NaN semantics in masked attention & argmax!
+        if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeRelaxed;
         auto tc0 = std::chrono::steady_clock::now();
         lib = [device newLibraryWithSource:@(msl_src.c_str()) options:opts error:&err];
         auto tc1 = std::chrono::steady_clock::now();
         if (!lib) { std::fprintf(stderr, "MSL compile error:\n%s\n", err.localizedDescription.UTF8String); return false; }
-        std::printf("[qgb] Compiled qwen35.metal in %.1f ms\n",
-                    std::chrono::duration<double, std::milli>(tc1 - tc0).count());
+        std::fprintf(stderr, "[qgb] Compiled qwen35.metal in %.1f ms\n",
+                     std::chrono::duration<double, std::milli>(tc1 - tc0).count());
 
-        pso_embed        = make_pso("embed_lookup_q4");
-        pso_rmsnorm      = make_pso("rmsnorm_f32_to_f16");
-        pso_gemv_k1      = make_pso("q4_g64_split_gemv_k1");
-        pso_reg_mma      = make_pso("q4_g64_split_reg_mma");
-        pso_gemm_prefill = make_pso("q4_g64_split_gemm_prefill");
-        pso_conv1d_rep   = make_pso("deltanet_conv1d_replay");
-        pso_qk_l2        = make_pso("deltanet_qk_l2norm");
-        pso_gates        = make_pso("deltanet_gates_f32");
-        pso_gdn_seq      = make_pso("gdn_seq_f32");
-        pso_gdn_rep      = make_pso("gdn_step_replay_f32");
-        pso_gdn_wy_prep  = make_pso("gdn_wy_prep_mma_c32");
-        pso_gdn_wy_rec   = make_pso("gdn_wy_recur_h16_c32");
-        pso_gated_norm   = make_pso("deltanet_gated_norm_f16");
-        pso_attn_prep_q  = make_pso("attn_prep_q_rope");
-        pso_attn_prep_kv = make_pso("attn_prep_kv_rope");
-        pso_attn_gqa     = make_pso("attn_gqa_f16_gated");
-        pso_fa_prefill   = make_pso("flash_attn_prefill_gqa_f16");
-        pso_splitkv_1    = make_pso("attn_gqa_splitkv_stage1");
-        pso_splitkv_2    = make_pso("attn_gqa_splitkv_reduce");
-        pso_swiglu       = make_pso("swiglu_f32_to_f16");
-        pso_argmax1      = make_pso("argmax_f32_stage1");
-        pso_argmax_rows  = make_pso("argmax_f32_rows_stage1");
-        pso_mtp_concat   = make_pso("mtp_pre_fc_concat_f16");
-        pso_shortlist_k1 = make_pso("q4_g64_split_shortlist_k1");
+        pso_embed           = make_pso("embed_lookup_q4");
+        pso_rmsnorm         = make_pso("rmsnorm_f32_to_f16");
+        pso_gemv_k1         = make_pso("q4_g64_split_gemv_k1");
+        pso_reg_mma         = make_pso("q4_g64_split_reg_mma");
+        pso_gemm_prefill    = make_pso("q4_g64_split_gemm_prefill");
+        pso_conv1d_rep      = make_pso("deltanet_conv1d_replay");
+        pso_qk_l2           = make_pso("deltanet_qk_l2norm");
+        pso_gates           = make_pso("deltanet_gates_f32");
+        pso_gdn_rep         = make_pso("gdn_step_replay_f32");
+        pso_gated_norm      = make_pso("deltanet_gated_norm_f16");
+        pso_attn_prep_q     = make_pso("attn_prep_q_rope");
+        pso_attn_prep_kv_q4 = make_pso("attn_prep_kv_rope_q4");
+        pso_fa_prefill_q4   = make_pso("flash_attn_prefill_gqa_q4");
+        pso_splitkv_q4_1    = make_pso("attn_gqa_splitkv_q4_stage1");
+        pso_splitkv_2       = make_pso("attn_gqa_splitkv_reduce");
+        pso_swiglu          = make_pso("swiglu_f32_to_f16");
+        pso_argmax_rows     = make_pso("argmax_f32_rows_stage1");
+        pso_topk8_softmax   = make_pso("topk8_softmax_f32_rows");
+        pso_mtp_concat      = make_pso("mtp_pre_fc_concat_f16");
+        pso_shortlist_k1    = make_pso("q4_g64_split_shortlist_k1");
 
         auto tl0 = std::chrono::steady_clock::now();
         fd = open(qgb_path.c_str(), O_RDONLY);
@@ -260,11 +323,30 @@ struct QgbEngine {
         const QgbHeader* hdr = reinterpret_cast<const QgbHeader*>(mapped);
         if (hdr->magic != kQgbMagic || hdr->version != kQgbVersion) return false;
         cfg = hdr->cfg;
+
+        // P1 #9 fix: validate geometry assumptions wired into kernels
+        if (cfg.num_attention_heads != 16 || cfg.num_key_value_heads != 4 ||
+            cfg.head_dim != 256 || cfg.rotary_dim != 64 ||
+            cfg.linear_num_key_heads != 16 || cfg.linear_num_value_heads != 32 ||
+            cfg.linear_head_dim != 128 || cfg.linear_conv_kernel != 4 ||
+            cfg.group_size != 64 || (cfg.hidden_size % 64) != 0 ||
+            (cfg.intermediate_size % 64) != 0) {
+            std::fprintf(stderr, "error: unsupported QGB model geometry (expected Qwen3.5 16Q/4KV d=256, GDN 16K/32V d=128, g=64)\n");
+            return false;
+        }
+
         const QgbTensorEntry* entries = reinterpret_cast<const QgbTensorEntry*>(
             reinterpret_cast<const uint8_t*>(mapped) + sizeof(QgbHeader));
 
         std::unordered_map<std::string, QgbTensorEntry> tmap;
-        for (uint32_t i = 0; i < hdr->num_tensors; ++i) tmap[std::string(entries[i].name)] = entries[i];
+        for (uint32_t i = 0; i < hdr->num_tensors; ++i) {
+            if (entries[i].dtype == TensorDtype::Q4_G64_SPLIT && (entries[i].shape[1] % 64) != 0) {
+                std::fprintf(stderr, "error: Q4 tensor %s K=%u not divisible by 64\n",
+                             entries[i].name, entries[i].shape[1]);
+                return false;
+            }
+            tmap[std::string(entries[i].name)] = entries[i];
+        }
 
         auto must_get = [&](const std::string& k) -> QgbTensorEntry {
             auto it = tmap.find(k);
@@ -273,6 +355,7 @@ struct QgbEngine {
         };
 
         embed_tokens = must_get("embed_tokens");
+        lm_head      = (!cfg.tie_word_embeddings && tmap.count("lm_head")) ? must_get("lm_head") : embed_tokens;
         final_norm   = must_get("final_norm");
 
         layers.resize(cfg.num_hidden_layers);
@@ -345,62 +428,60 @@ struct QgbEngine {
             }
         }
 
-        k_caches.resize(fa_idx);
-        v_caches.resize(fa_idx);
-        size_t kv_bytes = (size_t)cfg.num_key_value_heads * max_seq * cfg.head_dim * sizeof(uint16_t);
-        for (int i = 0; i < fa_idx; ++i) {
-            k_caches[i] = mkbuf(kv_bytes);
-            v_caches[i] = mkbuf(kv_bytes);
-        }
-        if (mtp.loaded) {
-            mtp_k_cache = mkbuf(kv_bytes);
-            mtp_v_cache = mkbuf(kv_bytes);
-        }
+        // Allocate Q4_g64 KV caches: 128B nibbles + 16B scale/bias per (head, pos) -> 3.56x smaller than FP16!
+        auto alloc_kv_q4 = [&]() -> KvCacheQ4 {
+            size_t q_bytes  = (size_t)cfg.num_key_value_heads * max_seq * 128;
+            size_t sb_bytes = (size_t)cfg.num_key_value_heads * max_seq * 4 * 2 * sizeof(uint16_t);
+            KvCacheQ4 kv;
+            kv.k_q  = mkbuf(q_bytes);
+            kv.k_sb = mkbuf(sb_bytes);
+            kv.v_q  = mkbuf(q_bytes);
+            kv.v_sb = mkbuf(sb_bytes);
+            return kv;
+        };
+        kv_caches.resize(fa_idx);
+        for (int i = 0; i < fa_idx; ++i) kv_caches[i] = alloc_kv_q4();
+        if (mtp.loaded) mtp_kv_cache = alloc_kv_q4();
 
         uint32_t D = cfg.hidden_size;
         uint32_t max_proj = std::max<uint32_t>({2 * cfg.intermediate_size, 12352, 10240});
-        buf_ids      = mkbuf((size_t)max_batch * sizeof(int32_t));
-        buf_x        = mkbuf((size_t)max_batch * D * sizeof(float));
-        buf_x_h16    = mkbuf((size_t)max_batch * D * sizeof(uint16_t));
-        buf_h_norm   = mkbuf((size_t)max_batch * D * sizeof(float));
-        buf_mtp_in   = mkbuf((size_t)max_batch * 2 * D * sizeof(uint16_t));
-        buf_mtp_x    = mkbuf((size_t)max_batch * D * sizeof(float));
-        buf_mtp_h    = mkbuf(2ULL * D * sizeof(float));
-        buf_last_h   = mkbuf((size_t)D * sizeof(float));
-        buf_proj     = mkbuf((size_t)max_batch * max_proj * sizeof(float));
-        buf_Q        = mkbuf((size_t)max_batch * 4096 * sizeof(float));
-        buf_K        = mkbuf((size_t)max_batch * 2048 * sizeof(float));
-        buf_V        = mkbuf((size_t)max_batch * 4096 * sizeof(float));
-        buf_G        = mkbuf((size_t)max_batch * 32 * sizeof(float));
-        buf_B        = mkbuf((size_t)max_batch * 32 * sizeof(float));
-        buf_O        = mkbuf((size_t)max_batch * 4096 * sizeof(float));
-        buf_mid_h16  = mkbuf((size_t)max_batch * cfg.intermediate_size * sizeof(uint16_t));
-        buf_gate_h16 = mkbuf((size_t)max_batch * 4096 * sizeof(uint16_t));
-        buf_logits   = mkbuf(8ULL * cfg.vocab_size * sizeof(float));
-        buf_short_logits = mkbuf(65568ULL * sizeof(float));
-        buf_arg_val  = mkbuf(8ULL * 256 * sizeof(float));
-        buf_arg_idx  = mkbuf(8ULL * 256 * sizeof(uint32_t));
+        buf_ids          = mkbuf((size_t)max_batch * sizeof(int32_t));
+        buf_x            = mkbuf((size_t)max_batch * D * sizeof(float));
+        buf_x_h16        = mkbuf((size_t)max_batch * D * sizeof(uint16_t));
+        buf_h_norm       = mkbuf((size_t)max_batch * D * sizeof(float));
+        buf_mtp_in       = mkbuf((size_t)max_batch * 2 * D * sizeof(uint16_t));
+        buf_mtp_x        = mkbuf((size_t)max_batch * D * sizeof(float));
+        buf_last_h       = mkbuf((size_t)D * sizeof(float));
+        buf_proj         = mkbuf((size_t)max_batch * max_proj * sizeof(float));
+        buf_Q            = mkbuf((size_t)max_batch * 4096 * sizeof(float));
+        buf_K            = mkbuf((size_t)max_batch * 2048 * sizeof(float));
+        buf_V            = mkbuf((size_t)max_batch * 4096 * sizeof(float));
+        buf_G            = mkbuf((size_t)max_batch * 32 * sizeof(float));
+        buf_B            = mkbuf((size_t)max_batch * 32 * sizeof(float));
+        buf_O            = mkbuf((size_t)max_batch * 4096 * sizeof(float));
+        buf_mid_h16      = mkbuf((size_t)max_batch * cfg.intermediate_size * sizeof(uint16_t));
+        buf_gate_h16     = mkbuf((size_t)max_batch * 4096 * sizeof(uint16_t));
+        buf_logits       = mkbuf((size_t)kMaxVerify * cfg.vocab_size * sizeof(float));
+        buf_short_logits = mkbuf((size_t)(kMaxShortlist + kSpecCount) * sizeof(float));
+        buf_arg_val      = mkbuf((size_t)kMaxVerify * 256 * sizeof(float));
+        buf_arg_idx      = mkbuf((size_t)kMaxVerify * 256 * sizeof(uint32_t));
+        buf_arg_ml       = mkbuf((size_t)kMaxVerify * 32 * 2 * sizeof(float));
 
-        buf_skv_m = mkbuf(8ULL * 16 * kSplitKvSplits * sizeof(float));
-        buf_skv_l = mkbuf(8ULL * 16 * kSplitKvSplits * sizeof(float));
-        buf_skv_o = mkbuf(8ULL * 16 * kSplitKvSplits * 256 * sizeof(float));
-
-        uint32_t max_chunks = std::max<uint32_t>(1, max_batch / 32);
-        buf_wy_W   = mkbuf((size_t)max_chunks * 32 * 32 * 128 * sizeof(uint16_t));
-        buf_wy_U   = mkbuf((size_t)max_chunks * 32 * 32 * 128 * sizeof(uint16_t));
-        buf_wy_L   = mkbuf((size_t)max_chunks * 32 * 32 * 32  * sizeof(uint16_t));
-        buf_wy_Gam = mkbuf((size_t)max_chunks * 32 * 32       * sizeof(float));
+        buf_skv_m = mkbuf((size_t)kMaxVerify * 16 * kSplitKvMaxSplits * sizeof(float));
+        buf_skv_l = mkbuf((size_t)kMaxVerify * 16 * kSplitKvMaxSplits * sizeof(float));
+        buf_skv_o = mkbuf((size_t)kMaxVerify * 16 * kSplitKvMaxSplits * 256 * sizeof(float));
 
         reset_state();
         auto tl1 = std::chrono::steady_clock::now();
-        std::printf("[qgb] Loaded %s (%.2f GiB, mtp=%s) in %.1f ms | GPU alloc: %.1f MiB\n",
-                    qgb_path.c_str(), double(st.st_size) / (1024.0 * 1024.0 * 1024.0),
-                    mtp.loaded ? "YES" : "no",
-                    std::chrono::duration<double, std::milli>(tl1 - tl0).count(),
-                    double(device.currentAllocatedSize) / (1024.0 * 1024.0));
+        std::fprintf(stderr, "[qgb] Loaded %s (%.2f GiB, mtp=%s, kv=Q4_g64, max_seq=%u) in %.1f ms | GPU alloc: %.1f MiB\n",
+                     qgb_path.c_str(), double(st.st_size) / (1024.0 * 1024.0 * 1024.0),
+                     mtp.loaded ? "YES" : "no", max_seq,
+                     std::chrono::duration<double, std::milli>(tl1 - tl0).count(),
+                     double(device.currentAllocatedSize) / (1024.0 * 1024.0));
         return true;
     }
 
+    // P0 #1 fix: reset_state ALWAYS clears checkpoints (KV is about to be overwritten from pos 0)
     void reset_state() {
         past_len = 0;
         rs_pend = 0;
@@ -408,15 +489,24 @@ struct QgbEngine {
         pend_slot = 0;
         live_tokens.clear();
         live_next_tok = -1;
+        checkpoints.clear();
         for (auto& b : conv_hists) std::memset(b.contents, 0, b.length);
         for (auto& b : ssm_states) std::memset(b.contents, 0, b.length);
     }
 
-    // Flush any pending rs_pend tokens into committed S and conv_hist[0..2] (before checkpointing or ending a turn!)
+    // P0 #1 fix: keep ONLY checkpoints whose token sequence is a strict prefix of live_tokens!
+    // Any checkpoint branching away or longer than live_tokens may point to overwritten KV slots.
+    void prune_checkpoints() {
+        checkpoints.erase(
+            std::remove_if(checkpoints.begin(), checkpoints.end(), [&](const RecurrentCheckpoint& ck) {
+                if (ck.tokens.size() > live_tokens.size()) return true;
+                return !std::equal(ck.tokens.begin(), ck.tokens.end(), live_tokens.begin());
+            }),
+            checkpoints.end());
+    }
+
     void flush_pending() {
         if (rs_pend == 0) return;
-        // Run a tiny 0-token replay commit? Even cleaner: replay rs_pend into S and shift conv_hist[n_rep..n_rep+2] -> [0..2]
-        // via a 1-dispatch Metal replay with T=0! Wait: our gdn_step_replay_f32 & deltanet_conv1d_replay both support T=0!
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
@@ -473,13 +563,10 @@ struct QgbEngine {
             ck.ssm[i].resize(32 * 128 * 128);
             std::memcpy(ck.ssm[i].data(), ssm_states[i].contents, 32 * 128 * 128 * sizeof(float));
         }
-        // Replace existing checkpoint of identical length or keep up to kMaxCheckpoints (preferring longest!)
         for (auto& old : checkpoints) {
             if (old.tokens == ck.tokens) { old = std::move(ck); return; }
         }
-        if (checkpoints.size() >= kMaxCheckpoints) {
-            checkpoints.erase(checkpoints.begin());
-        }
+        if (checkpoints.size() >= kMaxCheckpoints) checkpoints.erase(checkpoints.begin());
         checkpoints.push_back(std::move(ck));
     }
 
@@ -495,6 +582,8 @@ struct QgbEngine {
             std::memcpy(conv_hists[i].contents, ck.conv3[i].data(), 3 * 8192 * sizeof(float));
             std::memcpy(ssm_states[i].contents, ck.ssm[i].data(), 32 * 128 * 128 * sizeof(float));
         }
+        // Immediately prune any checkpoints longer than the restored checkpoint (KV past ck.past_len will be overwritten!)
+        prune_checkpoints();
     }
 
     static size_t lcp_len(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
@@ -504,113 +593,81 @@ struct QgbEngine {
         return i;
     }
 
-    // Smart prefix-preserving prefill:
-    //   1. Checks live_tokens (zero-copy append if exact prefix!) and saved checkpoints (1 ms restore!).
-    //   2. Automatically checkpoints right before trailing `<think>` (248068) so next user turn
-    //      after Qwen3.5's chat_template thinking-strip gets an instant ~95%+ prefix hit!
-    int32_t prefill_cached(const std::vector<int32_t>& prompt, bool enable_cache,
-                           size_t* out_cache_hit, double* out_pp_ms) {
-        flush_pending();
-        size_t hit = 0;
-        if (enable_cache) {
-            // Check exact live append first (highest priority, 0 ms copy)
-            size_t live_lcp = lcp_len(live_tokens, prompt);
-            bool can_use_live = (live_lcp == live_tokens.size() && live_lcp > 0 && live_lcp < prompt.size());
+    // Build exact SparseDist from GPU topk8_softmax_f32_rows output for row `m`
+    SparseDist build_sparse_dist(uint32_t m, const SamplingParams& sp, bool is_shortlist, uint32_t n_shortlist) const {
+        const float* vals = static_cast<const float*>(buf_arg_val.contents) + (size_t)m * 256;
+        const uint32_t* idxs = static_cast<const uint32_t*>(buf_arg_idx.contents) + (size_t)m * 256;
+        const float* ml = static_cast<const float*>(buf_arg_ml.contents) + (size_t)m * 64;
 
-            // Check checkpoints for best exact-prefix match (ckpt.tokens must be a prefix of prompt!)
-            int best_ck = -1;
-            size_t best_ck_len = can_use_live ? live_lcp : 0;
-            for (int i = 0; i < (int)checkpoints.size(); ++i) {
-                size_t cl = lcp_len(checkpoints[i].tokens, prompt);
-                if (cl == checkpoints[i].tokens.size() && cl < prompt.size() && cl > best_ck_len) {
-                    best_ck = i;
-                    best_ck_len = cl;
-                }
+        // 1. Exact full-vocab global (m_global, Z_global) across 32 TGs
+        double m_glob = -INFINITY;
+        for (int tg = 0; tg < 32; ++tg) {
+            double mt = (double)ml[tg * 2 + 0];
+            if (mt > m_glob) m_glob = mt;
+        }
+        double z_glob = 0.0;
+        for (int tg = 0; tg < 32; ++tg) {
+            double mt = (double)ml[tg * 2 + 0];
+            double lt = (double)ml[tg * 2 + 1];
+            if (mt > -1e30 && lt > 0.0) z_glob += lt * std::exp(mt - m_glob);
+        }
+
+        // 2. Gather and sort valid top-256 candidates descending
+        struct Cand { int32_t id; float raw; };
+        std::vector<Cand> cands;
+        cands.reserve(256);
+        for (int i = 0; i < 256; ++i) {
+            if (vals[i] <= -1e30f) continue;
+            uint32_t raw_idx = idxs[i];
+            int32_t tok = (int32_t)raw_idx;
+            if (is_shortlist && raw_idx >= n_shortlist) {
+                tok = (int32_t)(kSpecStart + (raw_idx - n_shortlist));
             }
+            cands.push_back({tok, vals[i]});
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            return (a.raw != b.raw) ? (a.raw > b.raw) : (a.id < b.id);
+        });
 
-            if (best_ck >= 0) {
-                restore_checkpoint(checkpoints[best_ck]);
-                hit = best_ck_len;
-            } else if (can_use_live) {
-                hit = live_lcp;
-            } else {
-                reset_state();
-                hit = 0;
+        // 3. Apply top_k (if > 0)
+        size_t lim = cands.size();
+        if (sp.top_k > 0 && sp.top_k < lim) lim = sp.top_k;
+
+        // 4. Compute exact probabilities using full-vocab Z (or top-k Z when top_k > 0)
+        double inv_t = 1.0 / std::max<double>(1e-6, (double)sp.temp);
+        SparseDist d;
+        d.items.reserve(lim);
+        double sub_z = 0.0;
+        if (sp.top_k > 0) {
+            double m0 = cands.empty() ? 0.0 : (double)cands[0].raw * inv_t;
+            for (size_t i = 0; i < lim; ++i) sub_z += std::exp((double)cands[i].raw * inv_t - m0);
+            double inv_z = (sub_z > 0.0) ? (1.0 / sub_z) : 1.0;
+            double cum = 0.0;
+            for (size_t i = 0; i < lim; ++i) {
+                double p = std::exp((double)cands[i].raw * inv_t - m0) * inv_z;
+                d.items.emplace_back(cands[i].id, (float)p);
+                cum += p;
+                if (sp.top_p < 1.0f && cum >= (double)sp.top_p) break;
             }
         } else {
-            reset_state();
-            checkpoints.clear();
-            hit = 0;
-        }
-
-        if (out_cache_hit) *out_cache_hit = hit;
-
-        // Detect trailing `<think>` (248068) within last 8 tokens so we split & checkpoint right BEFORE it!
-        size_t split_at = prompt.size();
-        if (enable_cache && prompt.size() > hit + 16) {
-            size_t scan_lo = (prompt.size() > 8) ? (prompt.size() - 8) : hit;
-            for (size_t j = prompt.size(); j > scan_lo; --j) {
-                if (prompt[j - 1] == 248068) { // <think>
-                    if (j - 1 > hit) split_at = j - 1;
-                    break;
-                }
+            double inv_z = (z_glob > 0.0) ? (1.0 / z_glob) : 1.0;
+            double cum = 0.0;
+            for (size_t i = 0; i < lim; ++i) {
+                double p = std::exp((double)cands[i].raw * inv_t - m_glob) * inv_z;
+                d.items.emplace_back(cands[i].id, (float)p);
+                cum += p;
+                if (sp.top_p < 1.0f && cum >= (double)sp.top_p) break;
             }
         }
 
-        double total_ms = 0.0;
-        int32_t next_tok = -1;
-        auto feed_span = [&](size_t s_beg, size_t s_end, bool need_logit) {
-            if (s_beg >= s_end) return;
-            std::vector<int32_t> argmax;
-            uint32_t D = cfg.hidden_size;
-            std::vector<float> prev_h;
-            if (mtp.loaded && past_len > 0) {
-                prev_h.resize(D);
-                std::memcpy(prev_h.data(), buf_last_h.contents, D * sizeof(float));
-            }
-            size_t pos = s_beg;
-            while (pos < s_end) {
-                uint32_t chunk = (uint32_t)std::min<size_t>(max_batch, s_end - pos);
-                bool is_last = (pos + chunk == s_end);
-                double ms = 0.0;
-                forward_trunk(prompt.data() + pos, chunk, false, false, need_logit && is_last, argmax, &ms);
-                total_ms += ms;
-                if (mtp.loaded) {
-                    const float* h_chunk = static_cast<const float*>(buf_h_norm.contents);
-                    if (!prev_h.empty()) {
-                        double mms = 0.0;
-                        forward_mtp_step(&prompt[pos], prev_h.data(), 1, false, 0, nullptr, &mms);
-                        total_ms += mms;
-                    }
-                    if (chunk > 1) {
-                        double mms = 0.0;
-                        forward_mtp_step(prompt.data() + pos + 1, h_chunk, chunk - 1, false, 0, nullptr, &mms);
-                        total_ms += mms;
-                    }
-                    prev_h.assign(h_chunk + (size_t)(chunk - 1) * D, h_chunk + (size_t)chunk * D);
-                }
-                pos += chunk;
-            }
-            if (mtp.loaded && !prev_h.empty()) {
-                std::memcpy(buf_last_h.contents, prev_h.data(), D * sizeof(float));
-            }
-            live_tokens.insert(live_tokens.end(), prompt.begin() + s_beg, prompt.begin() + s_end);
-            if (need_logit && !argmax.empty()) {
-                next_tok = argmax[0];
-                live_next_tok = next_tok;
-            }
-        };
-
-        if (split_at < prompt.size()) {
-            feed_span(hit, split_at, false);
-            save_checkpoint(); // ~49 MiB pre-<think> checkpoint!
-            feed_span(split_at, prompt.size(), true);
-        } else {
-            feed_span(hit, prompt.size(), true);
+        // 5. Renormalize truncated support to sum to 1.0
+        double renorm = 0.0;
+        for (const auto& kv : d.items) renorm += (double)kv.second;
+        if (renorm > 0.0) {
+            double inv_r = 1.0 / renorm;
+            for (auto& kv : d.items) kv.second = (float)((double)kv.second * inv_r);
         }
-
-        if (out_pp_ms) *out_pp_ms = total_ms;
-        return next_tok;
+        return d;
     }
 
     void encode_linear(id<MTLComputeCommandEncoder> enc, const QgbTensorEntry& w,
@@ -640,7 +697,6 @@ struct QgbEngine {
             [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + 15) / 16, (M + 7) / 8, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            // Tiled 32x64x32 hardware MMA prefill GEMM (4x-8x less weight traffic!)
             [enc setComputePipelineState:pso_gemm_prefill];
             [enc setBuffer:wbuf offset:w.offset atIndex:0];
             [enc setBuffer:wbuf offset:w.sb_offset atIndex:1];
@@ -656,7 +712,7 @@ struct QgbEngine {
     void encode_full_attn(id<MTLComputeCommandEncoder> enc,
                           const QgbTensorEntry& qkv_proj, const QgbTensorEntry& q_norm,
                           const QgbTensorEntry& k_norm, const QgbTensorEntry& o_proj,
-                          id<MTLBuffer> k_cache, id<MTLBuffer> v_cache,
+                          const KvCacheQ4& kv,
                           id<MTLBuffer> x_f32, id<MTLBuffer> x_h16,
                           uint32_t T, uint32_t cur_past) {
         encode_linear(enc, qkv_proj, x_h16, 0, buf_proj, 0, nil, 0, T, false);
@@ -676,31 +732,37 @@ struct QgbEngine {
         [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        [enc setComputePipelineState:pso_attn_prep_kv];
+        [enc setComputePipelineState:pso_attn_prep_kv_q4];
         [enc setBuffer:buf_proj offset:0 atIndex:0];
         [enc setBuffer:wbuf offset:k_norm.offset atIndex:1];
-        [enc setBuffer:k_cache offset:0 atIndex:2];
-        [enc setBuffer:v_cache offset:0 atIndex:3];
-        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+        [enc setBuffer:kv.k_q offset:0 atIndex:2];
+        [enc setBuffer:kv.k_sb offset:0 atIndex:3];
+        [enc setBuffer:kv.v_q offset:0 atIndex:4];
+        [enc setBuffer:kv.v_sb offset:0 atIndex:5];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, T, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        // Use Split-KV GQA FlashDecoding for decode/verify (T <= 8 && context >= 64)!
-        if (T <= 8 && (cur_past + T) >= 64) {
+        if (T <= kMaxVerify) {
+            // T-shared Split-KV Q4 FlashDecoding (adaptive n_splits 1..32, shares KV across 4 GQA heads x up to 4 verify rows!)
+            uint32_t end_pos = cur_past + T;
+            uint32_t n_splits = std::min<uint32_t>(kSplitKvMaxSplits, std::max<uint32_t>(1u, (end_pos + 63u) / 64u));
             SplitKvParams sp{
                 T, cur_past, max_seq,
                 cfg.num_attention_heads, cfg.num_key_value_heads,
-                cfg.head_dim, kSplitKvSplits, 1.0f / std::sqrt(float(cfg.head_dim))
+                cfg.head_dim, n_splits, 1.0f / std::sqrt(float(cfg.head_dim))
             };
-            [enc setComputePipelineState:pso_splitkv_1];
+            [enc setComputePipelineState:pso_splitkv_q4_1];
             [enc setBuffer:buf_Q offset:0 atIndex:0];
-            [enc setBuffer:k_cache offset:0 atIndex:1];
-            [enc setBuffer:v_cache offset:0 atIndex:2];
-            [enc setBuffer:buf_skv_m offset:0 atIndex:3];
-            [enc setBuffer:buf_skv_l offset:0 atIndex:4];
-            [enc setBuffer:buf_skv_o offset:0 atIndex:5];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, kSplitKvSplits, T)
+            [enc setBuffer:kv.k_q offset:0 atIndex:1];
+            [enc setBuffer:kv.k_sb offset:0 atIndex:2];
+            [enc setBuffer:kv.v_q offset:0 atIndex:3];
+            [enc setBuffer:kv.v_sb offset:0 atIndex:4];
+            [enc setBuffer:buf_skv_m offset:0 atIndex:5];
+            [enc setBuffer:buf_skv_l offset:0 atIndex:6];
+            [enc setBuffer:buf_skv_o offset:0 atIndex:7];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, n_splits, (T + 3) / 4)
                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
             [enc setComputePipelineState:pso_splitkv_2];
@@ -712,55 +774,53 @@ struct QgbEngine {
             [enc setBytes:&sp length:sizeof(sp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else if (T >= 16) {
-            // Tiled FlashAttention-2 Prefill MMA (BQ=16, BKV=32, 16x less KV DRAM traffic!)
+        } else {
+            // Tiled FlashAttention-2 Prefill MMA for Q4_g64 KV (handles ALL T >= 9, eliminates T=9..15 slow path!)
             AttnGqaParams gp{
                 T, cur_past, max_seq,
                 cfg.num_attention_heads, cfg.num_key_value_heads,
                 cfg.head_dim, 1.0f / std::sqrt(float(cfg.head_dim))
             };
-            [enc setComputePipelineState:pso_fa_prefill];
+            [enc setComputePipelineState:pso_fa_prefill_q4];
             [enc setBuffer:buf_Q offset:0 atIndex:0];
             [enc setBuffer:buf_gate_h16 offset:0 atIndex:1];
-            [enc setBuffer:k_cache offset:0 atIndex:2];
-            [enc setBuffer:v_cache offset:0 atIndex:3];
-            [enc setBuffer:buf_mid_h16 offset:0 atIndex:4];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+            [enc setBuffer:kv.k_q offset:0 atIndex:2];
+            [enc setBuffer:kv.k_sb offset:0 atIndex:3];
+            [enc setBuffer:kv.v_q offset:0 atIndex:4];
+            [enc setBuffer:kv.v_sb offset:0 atIndex:5];
+            [enc setBuffer:buf_mid_h16 offset:0 atIndex:6];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake((T + 15) / 16, cfg.num_attention_heads, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-        } else {
-            AttnGqaParams gp{
-                T, cur_past, max_seq,
-                cfg.num_attention_heads, cfg.num_key_value_heads,
-                cfg.head_dim, 1.0f / std::sqrt(float(cfg.head_dim))
-            };
-            [enc setComputePipelineState:pso_attn_gqa];
-            [enc setBuffer:buf_Q offset:0 atIndex:0];
-            [enc setBuffer:buf_gate_h16 offset:0 atIndex:1];
-            [enc setBuffer:k_cache offset:0 atIndex:2];
-            [enc setBuffer:v_cache offset:0 atIndex:3];
-            [enc setBuffer:buf_mid_h16 offset:0 atIndex:4];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
 
         encode_linear(enc, o_proj, buf_mid_h16, 0, x_f32, 0, x_f32, 0, T, true);
     }
 
     // Core trunk forward pass:
-    //   keep=false: commits all T tokens into S and conv_hist[0..2]; advances past_len += T, rs_pend = 0.
-    //   keep=true (speculative verify, T <= 8): replays rs_pend from prev pend_slot, flushes committed S,
-    //     stashes T new tokens in next pend_slot, computes logits for ALL T tokens!
-    //     Caller inspects argmax[0..T-1], decides accepted count, and updates past_len & rs_pend!
-    void forward_trunk(const int32_t* tokens, uint32_t T, bool keep, bool all_logits,
+    //   If samp && samp->temp > 0: fills out_dists (size n_logits) with exact SparseDist;
+    //   otherwise fills out_argmax (size n_logits) with lowest-index argmax.
+    bool forward_trunk(const int32_t* tokens, uint32_t T, bool keep, bool all_logits,
                        bool last_logit, std::vector<int32_t>& out_argmax,
+                       const SamplingParams* samp = nullptr,
+                       std::vector<SparseDist>* out_dists = nullptr,
                        double* out_gpu_ms = nullptr) {
+        // P0 #2 & #3 bounds checks
+        if (T == 0 || T > max_batch) return false;
+        if (keep && T > kMaxVerify) return false;
+        if (all_logits && T > kMaxVerify) return false;
+        if (past_len + T > max_seq) {
+            std::fprintf(stderr, "[qgb] context limit reached (past_len=%u + T=%u > max_seq=%u)\n",
+                         past_len, T, max_seq);
+            return false;
+        }
+
         std::memcpy(buf_ids.contents, tokens, T * sizeof(int32_t));
         uint32_t D = cfg.hidden_size;
         uint32_t inter = cfg.intermediate_size;
         int prev_slot = pend_slot;
         int next_slot = keep ? (1 - pend_slot) : pend_slot;
+        bool use_sampling = (samp != nullptr && samp->temp > 0.0f);
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -796,7 +856,6 @@ struct QgbEngine {
             if (!L.is_full) {
                 encode_linear(enc, L.qkvzba_proj, buf_x_h16, 0, buf_proj, 0, nil, 0, T, false);
 
-                // If keep==true, write post-conv K/V and G/B directly into pend_*[next_slot][sub] (zero extra copy!)
                 id<MTLBuffer> dst_K = keep ? pend_K[next_slot][sub] : buf_K;
                 id<MTLBuffer> dst_V = keep ? pend_V[next_slot][sub] : buf_V;
                 id<MTLBuffer> dst_G = keep ? pend_G[next_slot][sub] : buf_G;
@@ -835,53 +894,7 @@ struct QgbEngine {
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 }
 
-                // Recurrence
-                if (!keep && rs_pend == 0 && T >= 64) {
-                    uint32_t T_wy = T & ~31u;
-                    uint32_t T_rem = T - T_wy;
-                    GdnParams gdn_p{T_wy, cfg.linear_num_key_heads, cfg.linear_num_value_heads};
-                    [enc setComputePipelineState:pso_gdn_wy_prep];
-                    [enc setBuffer:buf_Q offset:0 atIndex:0];
-                    [enc setBuffer:dst_K offset:0 atIndex:1];
-                    [enc setBuffer:dst_V offset:0 atIndex:2];
-                    [enc setBuffer:dst_G offset:0 atIndex:3];
-                    [enc setBuffer:dst_B offset:0 atIndex:4];
-                    [enc setBuffer:buf_wy_W offset:0 atIndex:5];
-                    [enc setBuffer:buf_wy_U offset:0 atIndex:6];
-                    [enc setBuffer:buf_wy_L offset:0 atIndex:7];
-                    [enc setBuffer:buf_wy_Gam offset:0 atIndex:8];
-                    [enc setBytes:&gdn_p length:sizeof(gdn_p) atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake(T_wy / 32, cfg.linear_num_value_heads, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-
-                    [enc setComputePipelineState:pso_gdn_wy_rec];
-                    [enc setBuffer:buf_Q offset:0 atIndex:0];
-                    [enc setBuffer:dst_K offset:0 atIndex:1];
-                    [enc setBuffer:buf_wy_W offset:0 atIndex:2];
-                    [enc setBuffer:buf_wy_U offset:0 atIndex:3];
-                    [enc setBuffer:buf_wy_L offset:0 atIndex:4];
-                    [enc setBuffer:buf_wy_Gam offset:0 atIndex:5];
-                    [enc setBuffer:ssm_states[sub] offset:0 atIndex:6];
-                    [enc setBuffer:buf_O offset:0 atIndex:7];
-                    [enc setBytes:&gdn_p length:sizeof(gdn_p) atIndex:8];
-                    [enc dispatchThreadgroups:MTLSizeMake(8, cfg.linear_num_value_heads, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-
-                    if (T_rem > 0) {
-                        GdnParams tp{T_rem, cfg.linear_num_key_heads, cfg.linear_num_value_heads};
-                        [enc setComputePipelineState:pso_gdn_seq];
-                        [enc setBuffer:buf_Q offset:(size_t)T_wy * 2048 * 4 atIndex:0];
-                        [enc setBuffer:dst_K offset:(size_t)T_wy * 2048 * 4 atIndex:1];
-                        [enc setBuffer:dst_V offset:(size_t)T_wy * 4096 * 4 atIndex:2];
-                        [enc setBuffer:dst_G offset:(size_t)T_wy * 32 * 4 atIndex:3];
-                        [enc setBuffer:dst_B offset:(size_t)T_wy * 32 * 4 atIndex:4];
-                        [enc setBuffer:ssm_states[sub] offset:0 atIndex:5];
-                        [enc setBuffer:buf_O offset:(size_t)T_wy * 4096 * 4 atIndex:6];
-                        [enc setBytes:&tp length:sizeof(tp) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(32, cfg.linear_num_value_heads, 1)
-                            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                    }
-                } else {
+                {
                     GdnReplayParams rp{T, cfg.linear_num_key_heads, cfg.linear_num_value_heads, rs_pend, keep ? 1u : 0u};
                     [enc setComputePipelineState:pso_gdn_rep];
                     [enc setBuffer:buf_Q offset:0 atIndex:0];
@@ -915,7 +928,7 @@ struct QgbEngine {
                 encode_linear(enc, L.out_proj, buf_mid_h16, 0, buf_x, 0, buf_x, 0, T, true);
             } else {
                 encode_full_attn(enc, L.qkv_proj, L.q_norm, L.k_norm, L.o_proj,
-                                 k_caches[sub], v_caches[sub], buf_x, buf_x_h16, T, past_len);
+                                 kv_caches[sub], buf_x, buf_x_h16, T, past_len);
             }
 
             // Post-attention RMSNorm + SwiGLU MLP
@@ -942,7 +955,7 @@ struct QgbEngine {
             encode_linear(enc, L.down_proj, buf_mid_h16, 0, buf_x, 0, buf_x, 0, T, true);
         }
 
-        // 3. Final RMSNorm (compute for ALL T if mtp.loaded or all_logits, else only last token!)
+        // 3. Final RMSNorm + LM Head
         uint32_t n_logits = 0;
         if (all_logits || mtp.loaded) {
             RmsNormParams rp{T, D, cfg.rms_norm_eps, 0};
@@ -956,10 +969,10 @@ struct QgbEngine {
 
             if (all_logits) {
                 n_logits = T;
-                encode_linear(enc, embed_tokens, buf_x_h16, 0, buf_logits, 0, nil, 0, T, false);
+                encode_linear(enc, lm_head, buf_x_h16, 0, buf_logits, 0, nil, 0, T, false);
             } else if (last_logit) {
                 n_logits = 1;
-                encode_linear(enc, embed_tokens, buf_x_h16, (size_t)(T - 1) * D * 2,
+                encode_linear(enc, lm_head, buf_x_h16, (size_t)(T - 1) * D * 2,
                               buf_logits, 0, nil, 0, 1, false);
             }
         } else if (last_logit) {
@@ -973,18 +986,30 @@ struct QgbEngine {
             [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            encode_linear(enc, embed_tokens, buf_x_h16, 0, buf_logits, 0, nil, 0, 1, false);
+            encode_linear(enc, lm_head, buf_x_h16, 0, buf_logits, 0, nil, 0, 1, false);
         }
 
         if (n_logits > 0) {
-            uint32_t V = cfg.vocab_size;
-            [enc setComputePipelineState:pso_argmax_rows];
-            [enc setBuffer:buf_logits offset:0 atIndex:0];
-            [enc setBuffer:buf_arg_val offset:0 atIndex:1];
-            [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
-            [enc setBytes:&V length:sizeof(V) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(256, n_logits, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (use_sampling) {
+                TopKParams tp{cfg.vocab_size, 1.0f / std::max(1e-6f, samp->temp)};
+                [enc setComputePipelineState:pso_topk8_softmax];
+                [enc setBuffer:buf_logits offset:0 atIndex:0];
+                [enc setBuffer:buf_arg_val offset:0 atIndex:1];
+                [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
+                [enc setBuffer:buf_arg_ml offset:0 atIndex:3];
+                [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(32, n_logits, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                uint32_t V = cfg.vocab_size;
+                [enc setComputePipelineState:pso_argmax_rows];
+                [enc setBuffer:buf_logits offset:0 atIndex:0];
+                [enc setBuffer:buf_arg_val offset:0 atIndex:1];
+                [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
+                [enc setBytes:&V length:sizeof(V) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(256, n_logits, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         }
 
         [enc endEncoding];
@@ -1006,7 +1031,6 @@ struct QgbEngine {
             rs_pend = 0;
         }
 
-        // Convert post-final-norm half -> float in buf_h_norm when MTP is active!
         if (mtp.loaded) {
             const __fp16* src_h = static_cast<const __fp16*>(buf_x_h16.contents);
             float* dst_h = static_cast<float*>(buf_h_norm.contents);
@@ -1014,31 +1038,46 @@ struct QgbEngine {
         }
 
         out_argmax.clear();
+        if (out_dists) out_dists->clear();
         if (n_logits > 0) {
-            const float* pv = static_cast<const float*>(buf_arg_val.contents);
-            const uint32_t* pi = static_cast<const uint32_t*>(buf_arg_idx.contents);
-            out_argmax.resize(n_logits);
-            for (uint32_t m = 0; m < n_logits; ++m) {
-                float best_v = -INFINITY;
-                uint32_t best_i = 0;
-                for (int k = 0; k < 256; ++k) {
-                    if (pv[m * 256 + k] > best_v) { best_v = pv[m * 256 + k]; best_i = pi[m * 256 + k]; }
+            if (use_sampling && out_dists) {
+                out_dists->reserve(n_logits);
+                for (uint32_t m = 0; m < n_logits; ++m) {
+                    out_dists->push_back(build_sparse_dist(m, *samp, false, 0));
                 }
-                out_argmax[m] = (int32_t)best_i;
+            } else {
+                const float* pv = static_cast<const float*>(buf_arg_val.contents);
+                const uint32_t* pi = static_cast<const uint32_t*>(buf_arg_idx.contents);
+                out_argmax.resize(n_logits);
+                for (uint32_t m = 0; m < n_logits; ++m) {
+                    float best_v = -INFINITY;
+                    uint32_t best_i = 0;
+                    for (int k = 0; k < 256; ++k) {
+                        float v = pv[m * 256 + k];
+                        uint32_t idx = pi[m * 256 + k];
+                        if (v > best_v || (v == best_v && idx < best_i)) { best_v = v; best_i = idx; }
+                    }
+                    out_argmax[m] = (int32_t)best_i;
+                }
             }
         }
+        return true;
     }
 
-    // Run 1-layer Native MTP on T pairs (next_toks[0..T-1], h_inputs[0..T-1]) starting at mtp_past_len!
-    // If emit_draft=true, runs zero-RAM shortlist LM head (n_short + 32 specials) on position T-1,
-    // updates h_out (post-mtp.norm FP32 [D]) for chaining, and returns the drafted token ID!
     int32_t forward_mtp_step(const int32_t* next_toks, const float* h_inputs, uint32_t T,
                              bool emit_draft, uint32_t n_shortlist, float* h_out_last = nullptr,
-                             double* out_gpu_ms = nullptr) {
+                             const SamplingParams* samp = nullptr, SparseDist* out_dist = nullptr,
+                             std::mt19937_64* rng = nullptr, double* out_gpu_ms = nullptr) {
+        if (!mtp.loaded || T == 0 || T > max_batch) return -1;
+        if (mtp_past_len + T > max_seq) return -1;
+
+        n_shortlist = std::min<uint32_t>(n_shortlist, kMaxShortlist);
         uint32_t D = cfg.hidden_size;
         uint32_t inter = cfg.intermediate_size;
         std::memcpy(buf_ids.contents, next_toks, T * sizeof(int32_t));
         std::memcpy(buf_mtp_x.contents, h_inputs, (size_t)T * D * sizeof(float));
+
+        bool use_sampling = (samp != nullptr && samp->temp > 0.0f && out_dist != nullptr && rng != nullptr);
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1073,7 +1112,7 @@ struct QgbEngine {
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         encode_full_attn(enc, mtp.qkv_proj, mtp.q_norm, mtp.k_norm, mtp.o_proj,
-                         mtp_k_cache, mtp_v_cache, buf_mtp_x, buf_x_h16, T, mtp_past_len);
+                         mtp_kv_cache, buf_mtp_x, buf_x_h16, T, mtp_past_len);
 
         {
             RmsNormParams rp{T, D, cfg.rms_norm_eps, 0};
@@ -1096,10 +1135,9 @@ struct QgbEngine {
         }
         encode_linear(enc, mtp.down_proj, buf_mid_h16, 0, buf_mtp_x, 0, buf_mtp_x, 0, T, true);
 
-        // 4. Final mtp.norm on last token -> buf_x_h16 [D] + Zero-RAM shortlist LM head + argmax!
-        uint32_t spec_start = 248044;
-        uint32_t spec_count = 32;
-        uint32_t short_total = n_shortlist + spec_count;
+        // 4. Final mtp.norm + Zero-RAM shortlist LM head + argmax or topk8_softmax
+        bool use_short = (n_shortlist > 0 && n_shortlist < cfg.vocab_size);
+        uint32_t short_total = n_shortlist + kSpecCount;
 
         if (emit_draft) {
             size_t last_off = (size_t)(T - 1) * D * sizeof(float);
@@ -1112,31 +1150,41 @@ struct QgbEngine {
             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            if (n_shortlist > 0 && n_shortlist < cfg.vocab_size) {
-                ShortlistParams slp{n_shortlist, spec_start, spec_count, D};
+            id<MTLBuffer> lbuf = nil;
+            uint32_t lV = 0;
+            if (use_short) {
+                ShortlistParams slp{n_shortlist, kSpecStart, kSpecCount, D};
                 [enc setComputePipelineState:pso_shortlist_k1];
-                [enc setBuffer:wbuf offset:embed_tokens.offset atIndex:0];
-                [enc setBuffer:wbuf offset:embed_tokens.sb_offset atIndex:1];
+                [enc setBuffer:wbuf offset:lm_head.offset atIndex:0];
+                [enc setBuffer:wbuf offset:lm_head.sb_offset atIndex:1];
                 [enc setBuffer:buf_x_h16 offset:0 atIndex:2];
                 [enc setBuffer:buf_short_logits offset:0 atIndex:3];
                 [enc setBytes:&slp length:sizeof(slp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake((short_total + 3) / 4, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                [enc setComputePipelineState:pso_argmax1];
-                [enc setBuffer:buf_short_logits offset:0 atIndex:0];
-                [enc setBuffer:buf_arg_val offset:0 atIndex:1];
-                [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
-                [enc setBytes:&short_total length:sizeof(short_total) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                lbuf = buf_short_logits;
+                lV = short_total;
             } else {
-                encode_linear(enc, embed_tokens, buf_x_h16, 0, buf_logits, 0, nil, 0, 1, false);
-                uint32_t V = cfg.vocab_size;
-                [enc setComputePipelineState:pso_argmax1];
-                [enc setBuffer:buf_logits offset:0 atIndex:0];
+                encode_linear(enc, lm_head, buf_x_h16, 0, buf_logits, 0, nil, 0, 1, false);
+                lbuf = buf_logits;
+                lV = cfg.vocab_size;
+            }
+
+            if (use_sampling) {
+                TopKParams tp{lV, 1.0f / std::max(1e-6f, samp->temp)};
+                [enc setComputePipelineState:pso_topk8_softmax];
+                [enc setBuffer:lbuf offset:0 atIndex:0];
                 [enc setBuffer:buf_arg_val offset:0 atIndex:1];
                 [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
-                [enc setBytes:&V length:sizeof(V) atIndex:3];
+                [enc setBuffer:buf_arg_ml offset:0 atIndex:3];
+                [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_argmax_rows];
+                [enc setBuffer:lbuf offset:0 atIndex:0];
+                [enc setBuffer:buf_arg_val offset:0 atIndex:1];
+                [enc setBuffer:buf_arg_idx offset:0 atIndex:2];
+                [enc setBytes:&lV length:sizeof(lV) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
         }
@@ -1160,68 +1208,180 @@ struct QgbEngine {
             for (uint32_t d = 0; d < D; ++d) h_out_last[d] = (float)src_h[d];
         }
 
+        if (use_sampling) {
+            *out_dist = build_sparse_dist(0, *samp, use_short, n_shortlist);
+            return out_dist->sample(*rng);
+        }
+
         const float* pv = static_cast<const float*>(buf_arg_val.contents);
         const uint32_t* pi = static_cast<const uint32_t*>(buf_arg_idx.contents);
         float best_v = -INFINITY;
         uint32_t best_i = 0;
         for (int k = 0; k < 256; ++k) {
-            if (pv[k] > best_v) { best_v = pv[k]; best_i = pi[k]; }
+            if (pv[k] > best_v || (pv[k] == best_v && pi[k] < best_i)) { best_v = pv[k]; best_i = pi[k]; }
         }
-        if (n_shortlist > 0 && n_shortlist < cfg.vocab_size && best_i >= n_shortlist) {
-            return (int32_t)(spec_start + (best_i - n_shortlist));
+        if (use_short && best_i >= n_shortlist) {
+            return (int32_t)(kSpecStart + (best_i - n_shortlist));
         }
         return (int32_t)best_i;
     }
 
-    // Full prefill of prompt tokens (both trunk AND MTP 1-layer KV if mtp.loaded!)
-    int32_t prefill(const std::vector<int32_t>& tokens, double* total_ms = nullptr) {
-        double sum_ms = 0.0;
-        std::vector<int32_t> argmax;
-        size_t pos = 0;
+    // Drain any pending MTP refresh queue in chunks of <= max_batch (P0 #4 fix!)
+    void drain_mtp_refresh(std::vector<int32_t>& refresh_toks, std::vector<float>& refresh_h,
+                           bool leave_last_chunk, double* acc_ms = nullptr) {
+        if (!mtp.loaded || refresh_toks.empty()) return;
         uint32_t D = cfg.hidden_size;
-        std::vector<float> prev_chunk_last_h;
-
-        while (pos < tokens.size()) {
-            uint32_t chunk = (uint32_t)std::min<size_t>(max_batch, tokens.size() - pos);
-            bool is_last = (pos + chunk == tokens.size());
-            double ms = 0.0;
-            forward_trunk(tokens.data() + pos, chunk, /*keep=*/false, /*all_logits=*/false,
-                          /*last_logit=*/is_last, argmax, &ms);
-            sum_ms += ms;
-
-            // Feed MTP KV for positions [pos .. pos+chunk-1] shifted by 1 token:
-            // At MTP pos p, inputs are (tokens[p+1], h_trunk[p]).
-            if (mtp.loaded) {
-                const float* h_chunk = static_cast<const float*>(buf_h_norm.contents);
-                // If we have a boundary token from the end of the previous chunk:
-                if (!prev_chunk_last_h.empty()) {
-                    double mms = 0.0;
-                    forward_mtp_step(&tokens[pos], prev_chunk_last_h.data(), 1, false, 0, nullptr, &mms);
-                    sum_ms += mms;
-                }
-                if (chunk > 1) {
-                    double mms = 0.0;
-                    forward_mtp_step(tokens.data() + pos + 1, h_chunk, chunk - 1, false, 0, nullptr, &mms);
-                    sum_ms += mms;
-                }
-                prev_chunk_last_h.assign(h_chunk + (size_t)(chunk - 1) * D, h_chunk + (size_t)chunk * D);
-            }
-            pos += chunk;
+        size_t total = refresh_toks.size();
+        size_t limit = leave_last_chunk ? ((total > max_batch) ? (total - max_batch) : 0) : total;
+        size_t rpos = 0;
+        while (rpos < limit) {
+            uint32_t rc = (uint32_t)std::min<size_t>(max_batch, limit - rpos);
+            double mms = 0.0;
+            forward_mtp_step(refresh_toks.data() + rpos, refresh_h.data() + rpos * D, rc,
+                             false, 0, nullptr, nullptr, nullptr, nullptr, &mms);
+            if (acc_ms) *acc_ms += mms;
+            rpos += rc;
         }
-
-        if (mtp.loaded && !prev_chunk_last_h.empty()) {
-            std::memcpy(buf_last_h.contents, prev_chunk_last_h.data(), D * sizeof(float));
+        if (rpos > 0) {
+            refresh_toks.erase(refresh_toks.begin(), refresh_toks.begin() + rpos);
+            refresh_h.erase(refresh_h.begin(), refresh_h.begin() + rpos * D);
         }
-        if (total_ms) *total_ms = sum_ms;
-        return argmax.empty() ? -1 : argmax[0];
     }
 
-    // Bounded zero-RAM n-gram lookup (finds most recent suffix match of length >= 4 in context+output!)
+    // Smart prefix-preserving prefill (with P0 #1 & #2 fixes + sampling support for first token!)
+    int32_t prefill_cached(const std::vector<int32_t>& prompt, bool enable_cache,
+                           size_t* out_cache_hit, double* out_pp_ms,
+                           const SamplingParams* samp = nullptr, std::mt19937_64* rng = nullptr) {
+        flush_pending();
+        if (prompt.empty() || prompt.size() >= max_seq) {
+            std::fprintf(stderr, "[qgb] error: prompt length %zu invalid for max_seq=%u\n", prompt.size(), max_seq);
+            return -1;
+        }
+
+        size_t hit = 0;
+        if (enable_cache) {
+            prune_checkpoints();
+            size_t live_lcp = lcp_len(live_tokens, prompt);
+            bool can_use_live = (live_lcp == live_tokens.size() && live_lcp > 0 && live_lcp < prompt.size());
+
+            int best_ck = -1;
+            size_t best_ck_len = can_use_live ? live_lcp : 0;
+            for (int i = 0; i < (int)checkpoints.size(); ++i) {
+                size_t cl = lcp_len(checkpoints[i].tokens, prompt);
+                if (cl == checkpoints[i].tokens.size() && cl < prompt.size() && cl > best_ck_len) {
+                    best_ck = i;
+                    best_ck_len = cl;
+                }
+            }
+
+            if (best_ck >= 0) {
+                restore_checkpoint(checkpoints[best_ck]);
+                hit = best_ck_len;
+            } else if (can_use_live) {
+                hit = live_lcp;
+            } else {
+                reset_state();
+                hit = 0;
+            }
+        } else {
+            reset_state();
+            hit = 0;
+        }
+
+        if (out_cache_hit) *out_cache_hit = hit;
+
+        // Detect trailing `<think>` (248068) within last 8 tokens so we checkpoint right BEFORE it!
+        size_t split_at = prompt.size();
+        if (enable_cache && prompt.size() > hit + 16) {
+            size_t scan_lo = (prompt.size() > 8) ? (prompt.size() - 8) : hit;
+            for (size_t j = prompt.size(); j > scan_lo; --j) {
+                if (prompt[j - 1] == 248068) {
+                    if (j - 1 > hit) split_at = j - 1;
+                    break;
+                }
+            }
+        }
+
+        double total_ms = 0.0;
+        int32_t next_tok = -1;
+        bool use_samp = (samp != nullptr && samp->temp > 0.0f && rng != nullptr);
+
+        auto feed_span = [&](size_t s_beg, size_t s_end, bool need_logit) {
+            if (s_beg >= s_end) return;
+            std::vector<int32_t> argmax;
+            std::vector<SparseDist> dists;
+            uint32_t D = cfg.hidden_size;
+            std::vector<float> prev_h;
+            if (mtp.loaded && past_len > 0) {
+                prev_h.resize(D);
+                std::memcpy(prev_h.data(), buf_last_h.contents, D * sizeof(float));
+            }
+            size_t pos = s_beg;
+            while (pos < s_end) {
+                uint32_t chunk = (uint32_t)std::min<size_t>(max_batch, s_end - pos);
+                bool is_last = (pos + chunk == s_end);
+                double ms = 0.0;
+                bool ok = forward_trunk(prompt.data() + pos, chunk, false, false, need_logit && is_last,
+                                        argmax, (need_logit && is_last && use_samp) ? samp : nullptr,
+                                        (need_logit && is_last && use_samp) ? &dists : nullptr, &ms);
+                if (!ok) return;
+                total_ms += ms;
+                if (mtp.loaded) {
+                    const float* h_chunk = static_cast<const float*>(buf_h_norm.contents);
+                    if (!prev_h.empty()) {
+                        double mms = 0.0;
+                        forward_mtp_step(&prompt[pos], prev_h.data(), 1, false, 0, nullptr, nullptr, nullptr, nullptr, &mms);
+                        total_ms += mms;
+                    }
+                    if (chunk > 1) {
+                        double mms = 0.0;
+                        forward_mtp_step(prompt.data() + pos + 1, h_chunk, chunk - 1, false, 0, nullptr, nullptr, nullptr, nullptr, &mms);
+                        total_ms += mms;
+                    }
+                    prev_h.assign(h_chunk + (size_t)(chunk - 1) * D, h_chunk + (size_t)chunk * D);
+                }
+                pos += chunk;
+            }
+            if (mtp.loaded && !prev_h.empty()) {
+                std::memcpy(buf_last_h.contents, prev_h.data(), D * sizeof(float));
+            }
+            live_tokens.insert(live_tokens.end(), prompt.begin() + s_beg, prompt.begin() + s_end);
+            if (need_logit) {
+                if (use_samp && !dists.empty()) {
+                    next_tok = dists[0].sample(*rng);
+                    live_next_tok = next_tok;
+                } else if (!argmax.empty()) {
+                    next_tok = argmax[0];
+                    live_next_tok = next_tok;
+                }
+            }
+        };
+
+        if (split_at < prompt.size()) {
+            feed_span(hit, split_at, false);
+            save_checkpoint();
+            feed_span(split_at, prompt.size(), true);
+        } else {
+            feed_span(hit, prompt.size(), true);
+        }
+
+        prune_checkpoints();
+        if (out_pp_ms) *out_pp_ms = total_ms;
+        return next_tok;
+    }
+
+    // Simple uncached prefill (P1 #10 fix: delegates to prefill_cached so live_tokens stays accurate!)
+    int32_t prefill(const std::vector<int32_t>& tokens, double* total_ms = nullptr,
+                    const SamplingParams* samp = nullptr, std::mt19937_64* rng = nullptr) {
+        size_t hit = 0;
+        return prefill_cached(tokens, false, &hit, total_ms, samp, rng);
+    }
+
+    // Bounded zero-RAM n-gram lookup (P2 #17 fix: continuation allows matching up to hist[n-1])
     static bool lookup_ngram_draft(const std::vector<int32_t>& hist, uint32_t max_k,
                                    std::vector<int32_t>& out_draft) {
         size_t n = hist.size();
-        if (n < 8) return false;
-        // Try suffix lengths 5, 4, 3 (most specific match first, searching backwards)
+        if (n < 8 || max_k < 2) return false;
         for (size_t mlen : {5ul, 4ul, 3ul}) {
             if (n <= mlen + 1) continue;
             int32_t last0 = hist[n - 1];
@@ -1236,7 +1396,7 @@ struct QgbEngine {
                     if (hist[p + j] != hist[n - mlen + j]) { ok = false; break; }
                 }
                 if (ok) {
-                    size_t avail = std::min<size_t>(max_k, n - (p + mlen) - 1);
+                    size_t avail = std::min<size_t>(max_k, n - (p + mlen));
                     if (avail >= 2) {
                         out_draft.assign(hist.begin() + p + mlen, hist.begin() + p + mlen + avail);
                         return true;
@@ -1247,10 +1407,6 @@ struct QgbEngine {
         return false;
     }
 
-    // Generate N tokens using Hybrid Adaptive Speculation:
-    //   - Zero-cost bounded n-gram lookup (up to K=7) when copying code/XML/tool schemas
-    //   - Native MTP (K=n_draft, 49K zero-RAM shortlist) on novel code/reasoning
-    //   - Both share the EXACT same zero-copy rs_replay verifier!
     struct SpecStats {
         uint32_t generated = 0;
         uint32_t draft_total = 0;
@@ -1262,145 +1418,222 @@ struct QgbEngine {
         double wall_ms = 0.0;
     };
 
+    using TokenCallback = std::function<void(const int32_t*, size_t)>;
+
     std::vector<int32_t> generate_spec_mtp(int32_t first_tok, uint32_t max_new,
                                            uint32_t n_draft, uint32_t n_shortlist,
-                                           SpecStats& st, bool enable_ngram = true) {
+                                           SpecStats& st, bool enable_ngram = true,
+                                           const SamplingParams* samp = nullptr,
+                                           std::mt19937_64* rng = nullptr,
+                                           TokenCallback on_tokens = nullptr) {
+        // P0 #3 fix: clamp n_draft & n_shortlist strictly
+        n_draft = std::min<uint32_t>(n_draft, kMaxDraft);
+        n_shortlist = std::min<uint32_t>(n_shortlist, kMaxShortlist);
+        bool use_samp = (samp != nullptr && samp->temp > 0.0f && rng != nullptr);
+
         uint32_t D = cfg.hidden_size;
         std::vector<int32_t> out;
         out.reserve(max_new + 10);
+        if (first_tok < 0 || max_new == 0) return out;
         out.push_back(first_tok);
-        if (max_new <= 1 || first_tok == 248046 || first_tok == 248044) return out;
+        if (on_tokens) on_tokens(&first_tok, 1);
+        if (max_new <= 1 || is_eos_tok(first_tok)) return out;
 
-        // History buffer for zero-cost n-gram lookup (live prompt + generated tokens)
         std::vector<int32_t> full_hist = live_tokens;
         full_hist.push_back(first_tok);
 
         int32_t cur_tok = first_tok;
-        std::vector<float> h_buf(D);
-        std::memcpy(h_buf.data(), buf_last_h.contents, D * sizeof(float));
-        std::vector<float> h_chain(D);
+        std::vector<float> h_buf(D, 0.0f);
+        if (mtp.loaded) std::memcpy(h_buf.data(), buf_last_h.contents, D * sizeof(float));
+        std::vector<float> h_chain(D, 0.0f);
 
         std::vector<int32_t> refresh_toks;
         std::vector<float> refresh_h;
 
         auto tw0 = std::chrono::steady_clock::now();
-        std::vector<int32_t> verify_in(8);
+        std::vector<int32_t> verify_in(kMaxVerify);
         std::vector<int32_t> verify_out;
+        std::vector<SparseDist> verify_dists;
+        std::vector<SparseDist> draft_dists;
         std::vector<int32_t> ngram_buf;
+        std::vector<int32_t> step_emit;
         int ngram_cooldown = 0;
 
         while (out.size() < max_new) {
+            // P0 #2 fix: stop cleanly before exceeding max_seq!
+            if (past_len + 1 >= max_seq) break;
+            uint32_t ctx_room = max_seq - past_len - 1;
             uint32_t rem = (uint32_t)(max_new - out.size());
+            uint32_t max_k_allowed = std::min<uint32_t>({kMaxDraft, rem, ctx_room});
+
             uint32_t K = 0;
             std::vector<int32_t> drafts;
+            draft_dists.clear();
             bool used_ngram = false;
 
-            // 1A. Try zero-cost bounded n-gram draft first (up to K=7 -> M=8 verify in same ~41ms!)
-            if (enable_ngram && ngram_cooldown == 0 && rem >= 3 &&
-                lookup_ngram_draft(full_hist, std::min<uint32_t>(7, rem), ngram_buf)) {
+            // 1A. Try zero-cost bounded n-gram draft first (exact under both greedy AND rejection sampling!)
+            if (enable_ngram && ngram_cooldown == 0 && max_k_allowed >= 2 &&
+                lookup_ngram_draft(full_hist, max_k_allowed, ngram_buf)) {
                 drafts = ngram_buf;
                 K = (uint32_t)drafts.size();
                 used_ngram = true;
                 st.ngram_steps++;
-            } else {
+                if (use_samp) {
+                    draft_dists.resize(K);
+                    for (uint32_t k = 0; k < K; ++k) {
+                        draft_dists[k].is_point_mass = true;
+                        draft_dists[k].point_tok = drafts[k];
+                    }
+                }
+            } else if (mtp.loaded && n_draft > 0 && max_k_allowed >= 1) {
                 if (ngram_cooldown > 0) ngram_cooldown--;
-                K = std::min<uint32_t>(n_draft, rem);
-                if (K == 0) break;
+                K = std::min<uint32_t>(n_draft, max_k_allowed);
                 drafts.resize(K);
+                if (use_samp) draft_dists.resize(K);
 
-                // 1B. Native MTP draft (batches any pending accepted-token KV refresh!)
+                // P0 #4 fix: chunk-drain refresh_toks before calling emit_draft=true if > max_batch!
                 refresh_toks.push_back(cur_tok);
                 refresh_h.insert(refresh_h.end(), h_buf.begin(), h_buf.end());
+                if (refresh_toks.size() > max_batch) {
+                    drain_mtp_refresh(refresh_toks, refresh_h, /*leave_last_chunk=*/true, &st.draft_ms);
+                }
                 uint32_t n_ref = (uint32_t)refresh_toks.size();
                 uint32_t mtp_base_after_ref = mtp_past_len + n_ref;
 
-                double dms = 0.0;
-                drafts[0] = forward_mtp_step(refresh_toks.data(), refresh_h.data(), n_ref,
-                                             true, n_shortlist, h_chain.data(), &dms);
-                st.draft_ms += dms;
-                refresh_toks.clear();
-                refresh_h.clear();
+                // Ensure MTP KV also has room for n_ref + K - 1
+                if (mtp_past_len + n_ref + K > max_seq) {
+                    K = 0;
+                    drafts.clear();
+                    draft_dists.clear();
+                } else {
+                    double dms = 0.0;
+                    drafts[0] = forward_mtp_step(refresh_toks.data(), refresh_h.data(), n_ref,
+                                                 true, n_shortlist, h_chain.data(),
+                                                 use_samp ? samp : nullptr,
+                                                 use_samp ? &draft_dists[0] : nullptr,
+                                                 rng, &dms);
+                    st.draft_ms += dms;
+                    refresh_toks.clear();
+                    refresh_h.clear();
 
-                for (uint32_t k = 1; k < K; ++k) {
-                    double kms = 0.0;
-                    drafts[k] = forward_mtp_step(&drafts[k - 1], h_chain.data(), 1,
-                                                 true, n_shortlist, h_chain.data(), &kms);
-                    st.draft_ms += kms;
+                    for (uint32_t k = 1; k < K; ++k) {
+                        double kms = 0.0;
+                        drafts[k] = forward_mtp_step(&drafts[k - 1], h_chain.data(), 1,
+                                                     true, n_shortlist, h_chain.data(),
+                                                     use_samp ? samp : nullptr,
+                                                     use_samp ? &draft_dists[k] : nullptr,
+                                                     rng, &kms);
+                        st.draft_ms += kms;
+                    }
+                    mtp_past_len = mtp_base_after_ref;
                 }
-                mtp_past_len = mtp_base_after_ref;
+            } else {
+                // P1 #7 fix: !mtp.loaded or n_draft == 0 -> fall back cleanly to T=1 verify!
+                if (ngram_cooldown > 0) ngram_cooldown--;
+                K = 0;
             }
 
-            // 2. Verify [cur_tok, drafts[0..K-1]] in ONE trunk pass with keep=true (zero-copy rs_replay!)
+            // 2. Verify [cur_tok, drafts[0..K-1]] in ONE trunk pass with keep=true!
             verify_in[0] = cur_tok;
             for (uint32_t k = 0; k < K; ++k) verify_in[k + 1] = drafts[k];
 
             double vms = 0.0;
-            forward_trunk(verify_in.data(), K + 1, /*keep=*/true, /*all_logits=*/true,
-                          /*last_logit=*/false, verify_out, &vms);
+            bool ok = forward_trunk(verify_in.data(), K + 1, /*keep=*/true, /*all_logits=*/true,
+                                    /*last_logit=*/false, verify_out,
+                                    use_samp ? samp : nullptr,
+                                    use_samp ? &verify_dists : nullptr, &vms);
+            if (!ok) break;
             st.verify_ms += vms;
             st.verify_steps++;
             st.draft_total += K;
 
-            // 3. Exact greedy verification & off-by-one commit boundary!
+            // 3. Exact verification (greedy OR Leviathan et al. rejection sampling) + P1 #5 mid-draft EOS fix!
             uint32_t n_acc = 0;
-            while (n_acc < K && verify_out[n_acc] == drafts[n_acc]) {
-                out.push_back(drafts[n_acc]);
-                full_hist.push_back(drafts[n_acc]);
-                n_acc++;
-            }
-            st.draft_accepted += n_acc;
-
-            // Adaptive throttle: if an n-gram guess accepted < 2 tokens, cool down for 3 steps so MTP takes over!
-            if (used_ngram && n_acc < 2) {
-                ngram_cooldown = 3;
-            }
-
-            int32_t next_tok = verify_out[n_acc];
             bool hit_eos = false;
-            for (uint32_t a = 0; a < n_acc; ++a) {
-                if (drafts[a] == 248046 || drafts[a] == 248044) hit_eos = true;
+            int32_t next_tok = -1;
+            step_emit.clear();
+
+            if (!use_samp) {
+                while (n_acc < K && verify_out[n_acc] == drafts[n_acc]) {
+                    int32_t tok = drafts[n_acc];
+                    out.push_back(tok);
+                    full_hist.push_back(tok);
+                    step_emit.push_back(tok);
+                    n_acc++;
+                    if (is_eos_tok(tok)) { hit_eos = true; break; }
+                }
+                if (!hit_eos) {
+                    next_tok = verify_out[n_acc];
+                }
+            } else {
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                bool rejected = false;
+                for (uint32_t k = 0; k < K; ++k) {
+                    int32_t d = drafts[k];
+                    double p_d = (double)verify_dists[k].prob_of(d);
+                    double q_d = (double)draft_dists[k].prob_of(d);
+                    double accept_prob = (q_d > 0.0) ? std::min(1.0, p_d / q_d) : 0.0;
+                    if (u01(*rng) < accept_prob) {
+                        out.push_back(d);
+                        full_hist.push_back(d);
+                        step_emit.push_back(d);
+                        n_acc++;
+                        if (is_eos_tok(d)) { hit_eos = true; break; }
+                    } else {
+                        next_tok = SparseDist::sample_residual(verify_dists[k], draft_dists[k], *rng);
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!hit_eos && !rejected) {
+                    next_tok = verify_dists[K].sample(*rng);
+                }
             }
-            if (!hit_eos && out.size() < max_new) {
+
+            st.draft_accepted += n_acc;
+            if (used_ngram && n_acc < 2) ngram_cooldown = 3;
+
+            if (!hit_eos && out.size() < max_new && next_tok >= 0) {
                 out.push_back(next_tok);
                 full_hist.push_back(next_tok);
-                if (next_tok == 248046 || next_tok == 248044) hit_eos = true;
+                step_emit.push_back(next_tok);
+                if (is_eos_tok(next_tok)) hit_eos = true;
+            }
+            if (on_tokens && !step_emit.empty()) {
+                on_tokens(step_emit.data(), step_emit.size());
             }
 
-            // Commit EXACTLY (1 + n_acc) tokens: [cur_tok, drafts[0..n_acc-1]]!
+            // Commit EXACTLY (1 + n_acc) tokens: [cur_tok, drafts[0..n_acc-1]]
             past_len += (1 + n_acc);
             rs_pend = (1 + n_acc);
             live_tokens.push_back(cur_tok);
             for (uint32_t a = 0; a < n_acc; ++a) live_tokens.push_back(drafts[a]);
 
-            // Keep MTP KV refresh queue exact even across n-gram steps!
-            if (used_ngram) {
-                // We skipped feeding (cur_tok, h_buf) into MTP, so push it into refresh_toks!
-                refresh_toks.push_back(cur_tok);
-                refresh_h.insert(refresh_h.end(), h_buf.begin(), h_buf.end());
+            if (mtp.loaded) {
+                if (used_ngram || K == 0) {
+                    refresh_toks.push_back(cur_tok);
+                    refresh_h.insert(refresh_h.end(), h_buf.begin(), h_buf.end());
+                }
+                const float* trunk_h = static_cast<const float*>(buf_h_norm.contents);
+                for (uint32_t a = 0; a < n_acc; ++a) {
+                    refresh_toks.push_back(drafts[a]);
+                    refresh_h.insert(refresh_h.end(), trunk_h + (size_t)a * D, trunk_h + (size_t)(a + 1) * D);
+                }
+                if (!hit_eos) {
+                    std::memcpy(h_buf.data(), trunk_h + (size_t)n_acc * D, D * sizeof(float));
+                }
             }
-            const float* trunk_h = static_cast<const float*>(buf_h_norm.contents);
-            for (uint32_t a = 0; a < n_acc; ++a) {
-                refresh_toks.push_back(drafts[a]);
-                refresh_h.insert(refresh_h.end(), trunk_h + (size_t)a * D, trunk_h + (size_t)(a + 1) * D);
-            }
-            std::memcpy(h_buf.data(), trunk_h + (size_t)n_acc * D, D * sizeof(float));
-            cur_tok = next_tok;
+            if (!hit_eos) cur_tok = next_tok;
 
             if (hit_eos) break;
         }
 
-        // Flush final pending tokens + keep MTP KV aligned for seamless next-turn append!
-        std::memcpy(buf_last_h.contents, h_buf.data(), D * sizeof(float));
-        if (!refresh_toks.empty() && mtp.loaded) {
-            // Keep refresh_toks chunked <= max_batch if long n-gram streak happened
-            size_t rpos = 0;
-            while (rpos < refresh_toks.size()) {
-                uint32_t rc = (uint32_t)std::min<size_t>(max_batch, refresh_toks.size() - rpos);
-                forward_mtp_step(refresh_toks.data() + rpos, refresh_h.data() + rpos * D, rc, false, 0);
-                rpos += rc;
-            }
+        if (mtp.loaded) {
+            std::memcpy(buf_last_h.contents, h_buf.data(), D * sizeof(float));
+            drain_mtp_refresh(refresh_toks, refresh_h, /*leave_last_chunk=*/false);
         }
         flush_pending();
+        prune_checkpoints();
 
         auto tw1 = std::chrono::steady_clock::now();
         st.wall_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
@@ -1420,8 +1653,9 @@ int main(int argc, char** argv) {
         uint32_t bench_prefill = 512;
         uint32_t bench_decode = 128;
         uint32_t max_seq = 8192;
-        uint32_t n_draft = 3;
+        uint32_t n_draft = 4;
         uint32_t n_shortlist = 49152;
+        SamplingParams cli_samp{};
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -1434,6 +1668,10 @@ int main(int argc, char** argv) {
             else if (a == "--max-seq" && i + 1 < argc) max_seq = std::stoul(argv[++i]);
             else if (a == "--draft" && i + 1 < argc) n_draft = std::stoul(argv[++i]);
             else if (a == "--shortlist" && i + 1 < argc) n_shortlist = std::stoul(argv[++i]);
+            else if (a == "--temp" && i + 1 < argc) cli_samp.temp = std::stof(argv[++i]);
+            else if (a == "--top-p" && i + 1 < argc) cli_samp.top_p = std::stof(argv[++i]);
+            else if (a == "--top-k" && i + 1 < argc) cli_samp.top_k = std::stoul(argv[++i]);
+            else if (a == "--seed" && i + 1 < argc) cli_samp.seed = std::stoull(argv[++i]);
         }
 
         QgbEngine eng;
@@ -1464,13 +1702,13 @@ int main(int argc, char** argv) {
             for (uint32_t i = 1; i < N; ++i) {
                 double sms = 0.0;
                 int32_t prev = serial_out.back();
-                eng.forward_trunk(&prev, 1, false, false, true, am, &sms);
+                if (!eng.forward_trunk(&prev, 1, false, false, true, am, nullptr, nullptr, &sms)) break;
                 ser_ms += sms;
                 serial_out.push_back(am[0]);
-                if (am[0] == 248046 || am[0] == 248044) break;
+                if (is_eos_tok(am[0])) break;
             }
 
-            // 2. Speculative Native MTP (K=n_draft, shortlist=n_shortlist) + rs_replay!
+            // 2. Speculative Native MTP + Q4_g64 KV + T-shared Split-KV
             eng.reset_state();
             double pp_spec = 0.0;
             int32_t stok0 = eng.prefill(prompt, &pp_spec);
@@ -1494,11 +1732,11 @@ int main(int argc, char** argv) {
             double spec_tps = double(st.generated) / (st.wall_ms * 1e-3);
             double acc_rate = st.draft_total ? 100.0 * double(st.draft_accepted) / double(st.draft_total) : 0.0;
 
-            std::printf("\n=== QGB Speculative MTP + rs_replay Parity & Speedup (prompt=%zu, K=%u, shortlist=%u) ===\n",
+            std::printf("\n=== QGB Q4-KV + Speculative MTP Parity & Speedup (prompt=%zu, K=%u, shortlist=%u) ===\n",
                         prompt.size(), n_draft, n_shortlist);
             std::printf("Exact token match:  %zu / %zu (first_mismatch=%d)\n", exact, cmp_len, first_mismatch);
             std::printf("Serial M=1 decode:  %5.1f tok/s (%.2f ms/tok, pp=%.1f ms)\n",
-                        ser_tps, ser_ms / (serial_out.size() - 1), pp_ser);
+                        ser_tps, ser_ms / std::max<size_t>(1, serial_out.size() - 1), pp_ser);
             std::printf("Spec MTP decode:    %5.1f tok/s (%.2f ms/tok, pp=%.1f ms) -> %.2fx speedup!\n",
                         spec_tps, st.wall_ms / std::max(1u, st.generated), pp_spec, spec_tps / ser_tps);
             std::printf("Draft acceptance:   %u / %u (%.1f%%) | mean_len=%.2f | draft_ms=%.1f verify_ms=%.1f\n",
@@ -1507,39 +1745,88 @@ int main(int argc, char** argv) {
                         st.draft_ms, st.verify_ms);
             std::printf("GPU allocated:      %.1f MiB\n",
                         double(eng.device.currentAllocatedSize) / (1024.0 * 1024.0));
+        } else if (mode == "samp-test") {
+            auto prompt = load_prompt_tokens();
+            if (cli_samp.temp <= 0.0f) { cli_samp.temp = 0.7f; cli_samp.top_p = 0.95f; cli_samp.top_k = 20; }
+            std::mt19937_64 rng(cli_samp.seed);
+            eng.reset_state();
+            double pp_ms = 0.0;
+            int32_t tok0 = eng.prefill(prompt, &pp_ms, &cli_samp, &rng);
+            QgbEngine::SpecStats st{};
+            auto out = eng.generate_spec_mtp(tok0, bench_decode, n_draft, n_shortlist, st, true, &cli_samp, &rng);
+            double tps = double(st.generated) / (st.wall_ms * 1e-3);
+            double acc = st.draft_total ? 100.0 * double(st.draft_accepted) / double(st.draft_total) : 0.0;
+            std::printf("=== QGB Speculative Rejection Sampling (T=%.2f top_p=%.2f top_k=%u seed=%llu) ===\n",
+                        cli_samp.temp, cli_samp.top_p, cli_samp.top_k, (unsigned long long)cli_samp.seed);
+            std::printf("Generated %zu tokens in %.1f ms -> %.1f tok/s (pp=%.1f ms)\n",
+                        out.size(), st.wall_ms, tps, pp_ms);
+            std::printf("Acceptance: %u / %u (%.1f%%) | mean_len=%.2f | ngram_steps=%u | GPU=%.1f MiB\n",
+                        st.draft_accepted, st.draft_total, acc,
+                        double(st.generated) / std::max(1u, st.verify_steps),
+                        st.ngram_steps, double(eng.device.currentAllocatedSize) / (1024.0 * 1024.0));
+            std::printf("Tokens:");
+            for (int32_t t : out) std::printf(" %d", t);
+            std::printf("\n");
         } else if (mode == "serve-stdio") {
-            // Simple line-based protocol for bench_qgb.py:
-            //   Input line:  RUN <max_new> <cache_0_or_1> <n_draft> <shortlist> <n_tokens> <t0> <t1> ...
-            //   Output line: OK <cache_hit> <eval_toks> <pp_ms> <gen_toks> <gen_ms> <acc> <draft_tot> <ngram_steps> <gpu_mb> <g0> <g1> ...
+            // Line-based protocol for bench_qgb.py and server/qgb_server.py:
+            //   RUN         <max_new> <cache> <K> <sl> <ntok> <t0...>
+            //   RUN_SAMP    <max_new> <cache> <K> <sl> <temp> <top_p> <top_k> <seed> <ntok> <t0...>
+            //   STREAM_SAMP <max_new> <cache> <K> <sl> <temp> <top_p> <top_k> <seed> <ntok> <t0...>
+            //   RESET
+            //   QUIT
             std::string cmd;
             while (std::cin >> cmd) {
                 if (cmd == "QUIT") break;
                 if (cmd == "RESET") {
                     eng.reset_state();
-                    eng.checkpoints.clear();
                     std::printf("RESET_OK\n");
                     std::fflush(stdout);
                     continue;
                 }
-                if (cmd == "RUN") {
+                if (cmd == "RUN" || cmd == "RUN_SAMP" || cmd == "STREAM_SAMP") {
                     uint32_t max_new = 128, use_cache = 0, kd = 4, sl = 49152, ntok = 0;
-                    std::cin >> max_new >> use_cache >> kd >> sl >> ntok;
+                    SamplingParams sp{};
+                    bool stream = (cmd == "STREAM_SAMP");
+                    if (cmd == "RUN") {
+                        std::cin >> max_new >> use_cache >> kd >> sl >> ntok;
+                    } else {
+                        std::cin >> max_new >> use_cache >> kd >> sl >> sp.temp >> sp.top_p >> sp.top_k >> sp.seed >> ntok;
+                    }
                     std::vector<int32_t> prompt(ntok);
                     for (uint32_t i = 0; i < ntok; ++i) std::cin >> prompt[i];
 
+                    std::mt19937_64 rng(sp.seed);
                     size_t cache_hit = 0;
                     double pp_ms = 0.0;
-                    int32_t tok0 = eng.prefill_cached(prompt, use_cache != 0, &cache_hit, &pp_ms);
+                    int32_t tok0 = eng.prefill_cached(prompt, use_cache != 0, &cache_hit, &pp_ms,
+                                                      sp.temp > 0.0f ? &sp : nullptr, &rng);
                     QgbEngine::SpecStats st{};
-                    auto out = eng.generate_spec_mtp(tok0, max_new, kd, sl, st, true);
+                    QgbEngine::TokenCallback cb = nullptr;
+                    if (stream) {
+                        cb = [](const int32_t* toks, size_t n) {
+                            std::printf("TOK");
+                            for (size_t i = 0; i < n; ++i) std::printf(" %d", toks[i]);
+                            std::printf("\n");
+                            std::fflush(stdout);
+                        };
+                    }
+                    auto out = eng.generate_spec_mtp(tok0, max_new, kd, sl, st, true,
+                                                     sp.temp > 0.0f ? &sp : nullptr, &rng, cb);
 
                     double gpu_mb = double(eng.device.currentAllocatedSize) / (1024.0 * 1024.0);
-                    std::printf("OK %zu %zu %.2f %zu %.2f %u %u %u %.1f",
-                                cache_hit, prompt.size() - cache_hit, pp_ms,
-                                out.size(), st.wall_ms, st.draft_accepted, st.draft_total,
-                                st.ngram_steps, gpu_mb);
-                    for (int32_t t : out) std::printf(" %d", t);
-                    std::printf("\n");
+                    if (stream) {
+                        std::printf("DONE %zu %zu %.2f %zu %.2f %u %u %u %.1f\n",
+                                    cache_hit, prompt.size() - cache_hit, pp_ms,
+                                    out.size(), st.wall_ms, st.draft_accepted, st.draft_total,
+                                    st.ngram_steps, gpu_mb);
+                    } else {
+                        std::printf("OK %zu %zu %.2f %zu %.2f %u %u %u %.1f",
+                                    cache_hit, prompt.size() - cache_hit, pp_ms,
+                                    out.size(), st.wall_ms, st.draft_accepted, st.draft_total,
+                                    st.ngram_steps, gpu_mb);
+                        for (int32_t t : out) std::printf(" %d", t);
+                        std::printf("\n");
+                    }
                     std::fflush(stdout);
                 }
             }
@@ -1555,11 +1842,12 @@ int main(int argc, char** argv) {
             std::vector<int32_t> am;
             for (uint32_t i = 0; i < bench_decode; ++i) {
                 double sms = 0.0;
-                eng.forward_trunk(&tok, 1, false, false, true, am, &sms);
+                if (!eng.forward_trunk(&tok, 1, false, false, true, am, nullptr, nullptr, &sms)) break;
                 tok = am[0];
                 dec_ms += sms;
             }
-            std::printf("=== QGB Bench Split-KV (prefill=%u, decode=%u) ===\n", bench_prefill, bench_decode);
+            std::printf("=== QGB Q4-KV Bench (prefill=%u, decode=%u, max_seq=%u) ===\n",
+                        bench_prefill, bench_decode, max_seq);
             std::printf("Prefill: %.1f ms (%.1f tok/s)\n", pp_ms, bench_prefill / (pp_ms * 1e-3));
             std::printf("Decode:  %.1f ms (%.2f ms/tok -> %.1f tok/s)\n",
                         dec_ms, dec_ms / bench_decode, bench_decode / (dec_ms * 1e-3));

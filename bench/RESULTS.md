@@ -36,12 +36,22 @@
 
 ---
 
-## 3. Context Scaling & Memory Footprint
+## 3. Context Scaling & Memory Footprint (M4 16 GB & M1 8 GB `mirai`)
 
-| Context | `mlx-lm` (Q4 KV) | `llama.cpp` `mtp_k3` (Q4 KV) | **`qgb_engine`** (20K FP16 KV preallocated) |
-| :--- | :---: | :---: | :---: |
-| **`ctx_4096`** (4,175 tok) | `33.7 t/s`, peak `4,260 MiB` | `33.4 t/s` (`22.6s` pp), rss `3,778 MiB` | **`54.7 t/s`** (`19.7s` pp), **`3,246 MiB` GPU alloc** |
-| **`ctx_16384`** (16,463 tok) | `27.4 t/s`, peak `4,776 MiB` | `25.1 t/s` (`100.4s` pp), rss `3,804 MiB` | **`37.8 t/s`** (`needle=True`), **`3,246 MiB` GPU alloc** |
+With per-token **`Q4_g64` KV cache** (`10.125 KiB/token` across all 8 trunk + 1 MTP full-attention layers, **3.56× smaller** than FP16) + **T-shared Split-KV Q4 FlashDecoding** + **Q4 FlashAttention-2 prefill**:
+
+| Machine / Context | Max Seq Preallocated | GPU Allocated | Swap Used | Prefill | Decode (`M=1` / Spec `K=4`) | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **M4 16 GB** (`ctx_4096`, 4,175 tok) | `65,536` (64K) | `3,164.7 MiB` | `0.00M` | `230.6 t/s` | **`71.2 t/s`** (spec `K=4`) | Identifies `module_011.mm` via `<tool_call>` |
+| **M4 16 GB** (`bench`, 8,192 tok) | `65,536` (64K) | `3,164.7 MiB` | `0.00M` | `201.4 t/s` | `29.0 t/s` (`M=1` serial) | `34.4 ms/tok` at 8K |
+| **M4 16 GB** (`ctx_16384`, 16,463 tok) | `65,536` (64K) | `3,164.7 MiB` | `0.00M` | `155.7 t/s` | `24.7 t/s`* (spec `K=4`) | **`needle=True`** (`0x6B2E8EBBu`) |
+| **M4 16 GB** (OpenAI HTTP tool-call, `T=0.6`) | `8,192` | `2,597.7 MiB` | `0.00M` | `250.8 t/s` | **`70.1 t/s`** (sampled spec) | Exact `<think>` + `<tool_call>` JSON |
+| **M1 8 GB (`mirai`)** (`spec-parity`, 64K) | `65,536` (64K) | **`3,164.3 MiB`** | **`0.00M`** | — | `23.0 t/s` → **`36.5 t/s`** | **`128 / 128` exact match** |
+| **M1 8 GB (`mirai`)** (sampled `T=0.7`, 64K) | `65,536` (64K) | **`3,164.3 MiB`** | **`0.00M`** | — | **`30.3 t/s`** (sampled spec) | Exact Leviathan rejection sampling |
+| **M1 8 GB (`mirai`)** (4K inside 64K) | `65,536` (64K) | **`3,164.3 MiB`** | **`0.00M`** | `122.6 t/s` | `20.3 t/s` (`M=1` serial) | `0.00M` swap before & after |
+| **M1 8 GB (`mirai`)** (128K fit test!) | **`131,072` (128K)** | **`3,812.3 MiB`** | **`0.00M`** | `142.7 t/s` | `22.6 t/s` (`M=1` serial) | Fits inside M1's `5.33 GiB` limit with `1.5 GiB` spare |
+
+*\*Measured thermally hot immediately after 123s of back-to-back 4K + 16K prefill on fanless M4 Air; `attn_gqa_splitkv_q4_stage1` was subsequently unrolled to eliminate dynamic-index register spilling.*
 
 ---
 
@@ -49,9 +59,9 @@
 
 1. **Zero-copy `mmap` Q4_g64_split layout (`engine/include/qgb_format.h`):** Strips all 297 `visual.*` tensors, fuses `in_proj_qkv+z+a+b` (`[12352, 2560]`), `qkv_proj` (`[10240, 2560]`), and `gate_up_proj` (`[18432, 2560]`) (120 fewer Metal dispatches/step), and uses `Q4_0` split-half nibble packing so a single buffer drives all three matmul tiers:
    - `M=1`: coalesced `uint4` `q4_g64_split_gemv_k1` (`103.9 GB/s` = 98% of M4 ceiling).
-   - `M=2..16`: zero-shmem register-direct `thread_elements()` `q4_g64_split_reg_mma` (`1.56×` M8/M1, zero `Q4_K` $K=2$ cliff).
+   - `M=2..16`: zero-shmem register-direct `thread_elements()` `q4_g64_split_reg_mma` (`1.56×` M8/M1 on M4, `1.30×` on M1).
    - `M>16`: `32×64×32` hardware MMA `q4_g64_split_gemm_prefill`.
-2. **Zero-RAM `49,152`-row BPE `d2t` MTP shortlist (`q4_g64_split_shortlist_k1`):** Slices rows `0..49151` + 32 special tokens (`248044..248075`) straight from tied `embed_tokens` (0 extra RAM, 97.5%–98.3% coding/English/JSON coverage, **5.1× less MTP `lm_head` bandwidth**).
-3. **Hybrid Bounded N-gram + Native MTP inside a single zero-copy `rs_replay` verifier (`deltanet_conv1d_replay` + `gdn_step_replay_f32`):** Zero-cost up-to-`K=7` n-gram drafts on copied code/XML tool tags with adaptive cooldown into `K=4` native MTP on novel code/reasoning, zero 48 MiB rollback copies.
-4. **Chunkwise WY/MMA DeltaNet prefill (`gdn_wy_prep_mma_c32` + `gdn_wy_recur_h16_c32`) + Tiled FlashAttention-2 prefill (`flash_attn_prefill_gqa_f16`) + Split-KV GQA FlashDecoding (`attn_gqa_splitkv_*`):** 4 Q heads share each KV vector in 1 KiB SRAM (`4×` less KV decode reads, 32 splits saturating M4/M1 cores).
-5. **Pre-`<think>` 49 MiB DeltaNet Checkpointing:** Automatically snapshots recurrent state right before `<think>` (`248068`), preserving `8,253 / 8,255` cached tokens across Qwen3.5's chat-template thinking strip on Turn 3.
+2. **Per-Token `Q4_g64` KV Cache + T-Shared Split-KV FlashDecoding (`attn_prep_kv_rope_q4`, `attn_gqa_splitkv_q4_stage1`, `flash_attn_prefill_gqa_q4`):** Quantizes K and V per-token into 4 groups of 64 with half-rounded scale/bias directly during RoPE (`precise::sincos`), shrinking KV from `36 KiB/tok` to **`10.125 KiB/tok`** (64K = `648 MiB`, 128K = `1.27 GiB`) so both 64K and 128K run with **zero swap on an 8 GB M1**.
+3. **Zero-RAM `49,152`-row BPE `d2t` MTP shortlist (`q4_g64_split_shortlist_k1`):** Slices rows `0..49151` + 32 special tokens (`248044..248075`) straight from tied `embed_tokens` (0 extra RAM, 97.5%–98.3% coding/English/JSON coverage, **5.1× less MTP `lm_head` bandwidth**).
+4. **Hybrid Bounded N-gram + Native MTP with Exact Lossless Speculative Rejection Sampling (`topk8_softmax_f32_rows`):** Supports both deterministic greedy (`temp=0`) and exact Leviathan et al. speculative rejection sampling (`temp`, `top_p`, `top_k`, `seed`) via 32-TG GPU online `(m, l)` + top-256 extraction, sharing the same zero-copy `rs_replay` verifier (`deltanet_conv1d_replay` + `gdn_step_replay_f32`).
+5. **Pre-`<think>` 49 MiB DeltaNet Checkpointing + OpenAI HTTP Server (`server/qgb_server.py`):** Automatically snapshots recurrent state right before `<think>` (`248068`), strictly prunes stale checkpoints whenever KV is overwritten, and exposes `/v1/chat/completions` (SSE streaming + `<think>` → `reasoning_content` + `<tool_call>` XML → OpenAI `tool_calls` JSON).
