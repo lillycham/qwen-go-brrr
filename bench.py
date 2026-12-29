@@ -15,10 +15,14 @@ p.add_argument('--control-binary')
 p.add_argument('--control-model')
 p.add_argument('--control-shader')
 p.add_argument('--context', action='store_true', help='Use the long repository retrieval prompt')
+p.add_argument("--needle", action="store_true", help="Look up a record present in the repository prompt")
 a = p.parse_args()
 if a.trials < 5:
     p.error('at least five timed trials required')
 prompts = json.loads(Path('bench/context.json' if a.context else 'bench/prompts.json').read_text())
+if a.needle:
+    a.context = True
+    prompts = json.loads(Path("bench/needle.json").read_text())
 gold = None if a.record else json.loads(a.gold.read_text())
 def timeout(*_):
     raise TimeoutError('engine request')
