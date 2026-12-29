@@ -1,0 +1,44 @@
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 6bc1069..1a69ad8 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -710,8 +710,37 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     }
+     // the logits stay F32: with d2t the LM head result is scattered before build_out_f32 sees it
+     ggml_set_compute_type(ctx0, GGML_TYPE_F32);
+-    cur = build_lora_mm(head_w, cur);
+-    cb(cur, "result_output", -1);
++
++    const char * env_short = std::getenv("QWEN_MTP_SHORTLIST");
++    const int64_t n_short = (env_short && !model.d2t) ? std::atoll(env_short) : 0;
++    if (n_short > 0 && n_short < head_w->ne[1]) {
++        const int64_t n_vocab_full = (int64_t) model.vocab.n_tokens();
++        const int64_t spec_start   = 248044;
++        const int64_t spec_count   = (spec_start + 32 <= head_w->ne[1]) ? 32 : 0;
++
++        ggml_tensor * head_short = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_short, head_w->nb[1], 0);
++        ggml_tensor * logits_short = build_lora_mm(head_short, cur);
++        const int64_t n_outputs = logits_short->ne[1];
++
++        ggml_tensor * logits = ggml_fill(ctx0,
++                ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab_full, n_outputs), -INFINITY);
++        ggml_tensor * dst_short = ggml_view_2d(ctx0, logits, n_short, n_outputs, logits->nb[1], 0);
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, logits_short, dst_short));
++
++        if (spec_count > 0 && spec_start >= n_short) {
++            ggml_tensor * head_spec = ggml_view_2d(ctx0, head_w, head_w->ne[0], spec_count,
++                    head_w->nb[1], (size_t) spec_start * head_w->nb[1]);
++            ggml_tensor * logits_spec = build_lora_mm(head_spec, cur);
++            ggml_tensor * dst_spec = ggml_view_2d(ctx0, logits, spec_count, n_outputs,
++                    logits->nb[1], (size_t) spec_start * logits->nb[0]);
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0, logits_spec, dst_spec));
++        }
++        cur = logits;
++        cb(cur, "result_output_shortlist", -1);
++    } else {
++        cur = build_lora_mm(head_w, cur);
++        cb(cur, "result_output", -1);
++    }
+ 
+     if (model.d2t) {
+         const int64_t n_draft_vocab = cur->ne[0];

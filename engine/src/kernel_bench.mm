@@ -80,110 +80,157 @@ kernel void q4_g64_gemv_k1(
 }
 
 // ============================================================================
-// 1B. Hardware simdgroup_matrix<half, 8, 8> Thin-GEMM for M in [2..8]!
-//     High-occupancy design: 4 SGs/TG (128 threads), each SG owns 16 rows
-//     (2 MMA tiles -> 2x mX reuse!) -> 64 rows/TG!
-//     Only 5 KiB total SRAM: sh_X[8][32] (512B) + sh_W[4][16][32] (4 KiB)
-//     No bank conflicts, 100% coalesced 16-byte loads per group of 4 lanes,
-//     fast half2 0x64006400 bit-OR dequant!
+// 1B. Register-Direct simdgroup_matrix Thin-GEMM for M in [2..8]!
+//     ZERO threadgroup staging & ZERO barriers in the K-loop!
+//     Uses Apple Silicon 8x8 lane mapping (fm, fn) + thread_elements() +
+//     split-K across NSG=8 SIMD groups (1 reduction only at the very end!).
+//     Layout: each 32-weight sub-block stores 16 bytes with byte j = (lo=w[j], hi=w[j+16]),
+//     so 1 group of 64 weights = two 32-weight sub-blocks sharing half2 (scale, bias).
 // ============================================================================
-kernel void q4_g64_thin_mma_m8(
-    device const uint32_t* W_q   [[buffer(0)]],
-    device const half2*    W_sb  [[buffer(1)]],
-    device const half*     X     [[buffer(2)]], // [M, K]
-    device float*          Y     [[buffer(3)]], // [M, N]
+inline short lane_fm(ushort l) { return ((l >> 2) & 4) + ((l >> 1) & 3); }
+inline short lane_fn(ushort l) { return (((l >> 2) & 2) << 1) + ((l & 1) << 1); }
+
+kernel void q4_g64_reg_mma_m8(
+    device const uint16_t* W_q   [[buffer(0)]], // [N, K/4] uint16 (8 ushorts = 16 bytes per 32-weight sub-block)
+    device const half2*    W_sb  [[buffer(1)]], // [N, K/64] half2 (scale, bias)
+    device const half*     X     [[buffer(2)]], // [8, K] half
+    device float*          Y     [[buffer(3)]], // [M, N] float
     constant GemvParams&   p     [[buffer(4)]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id   [[simdgroup_index_in_threadgroup]],
     uint tgpig     [[threadgroup_position_in_grid]]
 ) {
-    uint row_base = tgpig * 64 + simd_id * 16;
-    if (row_base >= p.N) return;
+    // NSG = 8 SIMD groups (256 threads) split K; NT = 2 (16 output rows / TG)
+    constexpr short NSG = 8;
+    constexpr short NT  = 2;
+    const short fm = lane_fm(simd_lane); // 0..7
+    const short fn = lane_fn(simd_lane); // 0, 2, 4, 6
 
-    uint n_u32 = p.K >> 3;
-    uint n_grp = p.K >> 6;
+    const uint row0 = tgpig * (8 * NT);
+    const uint n_blk32 = p.K >> 5; // K / 32 (number of 32-weight sub-blocks)
+    const uint n_grp64 = p.K >> 6; // K / 64
 
-    // 5.5 KiB total SRAM -> maximal occupancy on Apple7 & Apple9!
-    threadgroup half  sh_X[8][32];      // 512 B (shared by all 4 SGs)
-    threadgroup half  sh_W[4][16][32];  // 4 KiB (1 KiB private per SG)
-    threadgroup float sh_Y[4][8][16];   // 2 KiB epilogue (actually 6.5 KiB total)
-
-    simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-    uint lid = simd_id * 32 + simd_lane; // 0..127
-    // Load sh_X[8][32]: 128 threads * 2 halfs = 256 halfs = 8 * 32
-    uint xm = lid >> 4;         // 0..7
-    uint xk = (lid & 15) << 1;  // 0, 2, ..., 30
-
-    // Load sh_W[simd_id][16][32]: 16 rows x 4 uint32s = 64 uint32s -> 2 uint32s/lane!
-    // lane = 0..31: r_local = lane >> 2 (0..7), u_in_halfgrp = lane & 3 (0..3)
-    // Pass 0 -> rows 0..7, Pass 1 -> rows 8..15.
-    uint r_loc = simd_lane >> 2; // 0..7
-    uint u_loc = simd_lane & 3;  // 0..3
-
-    for (uint kb = 0; kb < p.K; kb += 32) {
-        uint g = kb >> 6;           // group index (each group of 64 spans 2 iterations of kb+=32)
-        uint u_off = (kb >> 3) + u_loc;
-
-        // 1. Cooperative load of X[0..7, kb..kb+31]
-        if (xm < p.M) {
-            *(threadgroup half2*)(&sh_X[xm][xk]) = *(device const half2*)(X + (ulong)xm * p.K + kb + xk);
-        } else {
-            *(threadgroup half2*)(&sh_X[xm][xk]) = half2(0.0h);
-        }
-
-        // 2. Each SG loads & dequants 16 rows x 32 weights
-        #pragma unroll
-        for (uint pass = 0; pass < 2; ++pass) {
-            uint r = r_loc + pass * 8;
-            uint grow = row_base + r;
-            half4 w0 = half4(0.0h);
-            half4 w1 = half4(0.0h);
-            if (grow < p.N) {
-                uint32_t packed = W_q[(ulong)grow * n_u32 + u_off];
-                half2 sb = W_sb[(ulong)grow * n_grp + g];
-                half2 s2 = half2(sb.x);
-                half2 b2 = half2(sb.y) - half2(1024.0h) * s2;
-
-                uint32_t p01 = ((packed & 0x000Fu) | ((packed & 0x00F0u) << 12)) | 0x64006400u;
-                uint32_t p23 = (((packed >> 8) & 0x000Fu) | (((packed >> 8) & 0x00F0u) << 12)) | 0x64006400u;
-                uint32_t p45 = (((packed >> 16) & 0x000Fu) | (((packed >> 16) & 0x00F0u) << 12)) | 0x64006400u;
-                uint32_t p67 = (((packed >> 24) & 0x000Fu) | (((packed >> 24) & 0x00F0u) << 12)) | 0x64006400u;
-
-                w0 = half4(fma(as_type<half2>(p01), s2, b2), fma(as_type<half2>(p23), s2, b2));
-                w1 = half4(fma(as_type<half2>(p45), s2, b2), fma(as_type<half2>(p67), s2, b2));
-            }
-            *(threadgroup half4*)(&sh_W[simd_id][r][u_loc * 8 + 0]) = w0;
-            *(threadgroup half4*)(&sh_W[simd_id][r][u_loc * 8 + 4]) = w1;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 3. Hardware 8x8 MMA: mX reused TWICE across rows 0..7 and 8..15!
-        #pragma unroll
-        for (uint kk = 0; kk < 32; kk += 8) {
-            simdgroup_matrix<half, 8, 8> mX, mW0, mW1;
-            simdgroup_load(mX,  &sh_X[0][kk], 32);
-            simdgroup_load(mW0, &sh_W[simd_id][0][kk], 32, ulong2(0, 0), true);
-            simdgroup_load(mW1, &sh_W[simd_id][8][kk], 32, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc0, mX, mW0, acc0);
-            simdgroup_multiply_accumulate(acc1, mX, mW1, acc1);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Row pointers for NT=2 8-row tiles (clamped to N-1)
+    device const uint16_t* w_ptr[NT];
+    device const half2*   sb_ptr[NT];
+    #pragma unroll
+    for (short t = 0; t < NT; ++t) {
+        uint r = min(row0 + 8 * t + (uint)fm, p.N - 1);
+        w_ptr[t]  = W_q  + (ulong)r * (n_blk32 * 8) + fn; // fn in {0,2,4,6} -> ushort offset inside 8-ushort block!
+        sb_ptr[t] = W_sb + (ulong)r * n_grp64;
     }
 
-    simdgroup_store(acc0, &sh_Y[simd_id][0][0], 16);
-    simdgroup_store(acc1, &sh_Y[simd_id][0][8], 16);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // Input pointers for B columns fn and fn+1 (batch rows 0..7)
+    device const half* x_ptr0 = X + (ulong)min((uint)fn,     p.M - 1) * p.K + 2 * fm;
+    device const half* x_ptr1 = X + (ulong)min((uint)(fn+1), p.M - 1) * p.K + 2 * fm;
+    const bool valid_col0 = ((uint)fn < p.M);
+    const bool valid_col1 = ((uint)(fn + 1) < p.M);
 
-    for (uint idx = simd_lane; idx < p.M * 16; idx += 32) {
-        uint m = idx >> 4;
-        uint r = idx & 15;
-        uint grow = row_base + r;
-        if (grow < p.N) {
-            Y[(ulong)m * p.N + grow] = sh_Y[simd_id][m][r];
+    float acc[NT][2];
+    #pragma unroll
+    for (short t = 0; t < NT; ++t) { acc[t][0] = 0.0f; acc[t][1] = 0.0f; }
+
+    constexpr ushort k1024 = 0x6400u;
+
+    for (uint ib = simd_id; ib < n_blk32; ib += NSG) {
+        uint g = ib >> 1; // group of 64
+
+        // Load X sub-block (32 halfs): b0 = w[0..15] (2*fm, 2*fm+1), b1 = w[16..31] (2*fm+16, 2*fm+17)
+        float2 b0_c0 = valid_col0 ? float2(*(device const half2*)(x_ptr0 + ib * 32))      : float2(0.0f);
+        float2 b0_c1 = valid_col1 ? float2(*(device const half2*)(x_ptr1 + ib * 32))      : float2(0.0f);
+        float2 b1_c0 = valid_col0 ? float2(*(device const half2*)(x_ptr0 + ib * 32 + 16)) : float2(0.0f);
+        float2 b1_c1 = valid_col1 ? float2(*(device const half2*)(x_ptr1 + ib * 32 + 16)) : float2(0.0f);
+
+        // Pre-scale b1 by 1/16 so high nibbles (0x00F0 = 16*q) need ZERO bit-shift!
+        float2 b1s_c0 = b1_c0 * (1.0f / 16.0f);
+        float2 b1s_c1 = b1_c1 * (1.0f / 16.0f);
+
+        // Compute sum of X across the 32 weights for the affine bias term!
+        // Wait: even cleaner — fold bias directly into half2(q) * s + b OR accumulate b * sum(x) via MMA!
+        // Folding (q * s + b) into half2 ma takes only 1 fma and handles arbitrary group_size=64 bias!
+        ushort2 q[NT];
+        half2  sb[NT];
+        #pragma unroll
+        for (short t = 0; t < NT; ++t) {
+            device const uint16_t* qs = w_ptr[t] + ib * 8;
+            q[t]  = ushort2(qs[0], qs[1]);
+            sb[t] = sb_ptr[t][g];
+        }
+
+        simdgroup_float8x8 mp[NT];
+        #pragma unroll
+        for (short t = 0; t < NT; ++t) {
+            mp[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+
+        // 4 MMA steps cover all 32 K-elements!
+        // s=0: lo nibbles of low byte  (k = 2*fm + 0,  b0.x)
+        // s=1: hi nibbles of low byte  (k = 2*fm + 16, b1.x / 16)
+        // s=2: lo nibbles of high byte (k = 2*fm + 1,  b0.y)
+        // s=3: hi nibbles of high byte (k = 2*fm + 17, b1.y / 16)
+        // Note: For affine w = q*s + b, we can compute dot(q, x) * s + sum(x) * b, OR
+        // write `h_lo = (1024 + q_lo) - 1024` and `h_hi = (1024 + 16*q_hi) - 1024`!
+        // Even better: add `b / s`? No, s can be 0! Instead add `b` inside `ma`? Wait:
+        // For s=0,2: `ma = fma(as_type<half2>((qq & 0x000F) | k1024), s, b - 1024*s)`!
+        // For s=1,3: `ma = fma(as_type<half2>((qq & 0x00F0) | k1024), s, 16*b - 1024*s)` (since b1 is /16)!
+        // ZERO extra MMA ops, ZERO bias sum overhead, exact affine Q4_g64!
+        #pragma unroll
+        for (short s = 0; s < 4; ++s) {
+            simdgroup_float8x8 mb;
+            const bool is_b1 = (s & 1) != 0;
+            const bool is_y  = (s >= 2);
+            const float2 v0 = is_b1 ? b1s_c0 : b0_c0;
+            const float2 v1 = is_b1 ? b1s_c1 : b0_c1;
+            mb.thread_elements()[0] = is_y ? v0.y : v0.x;
+            mb.thread_elements()[1] = is_y ? v1.y : v1.x;
+
+            #pragma unroll
+            for (short t = 0; t < NT; ++t) {
+                const ushort2 qq = (s < 2) ? q[t] : (q[t] >> 8);
+                const half2 s2 = half2(sb[t].x);
+                const half2 b_adj = is_b1
+                    ? fma(half2(-1024.0h), s2, half2(sb[t].y * 16.0h))
+                    : fma(half2(-1024.0h), s2, half2(sb[t].y));
+                const ushort mask = is_b1 ? 0x00F0u : 0x000Fu;
+                const half2 h = fma(as_type<half2>((qq & mask) | k1024), s2, b_adj);
+
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+                simdgroup_multiply_accumulate(mp[t], ma, mb, mp[t]);
+            }
+        }
+
+        #pragma unroll
+        for (short t = 0; t < NT; ++t) {
+            acc[t][0] += mp[t].thread_elements()[0];
+            acc[t][1] += mp[t].thread_elements()[1];
+        }
+    }
+
+    // Single cross-SG reduction at the very end (NSG * NT * 64 floats = 4 KiB!)
+    threadgroup float red[NSG][NT][64];
+    #pragma unroll
+    for (short t = 0; t < NT; ++t) {
+        red[simd_id][t][2 * simd_lane + 0] = acc[t][0];
+        red[simd_id][t][2 * simd_lane + 1] = acc[t][1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = simd_id * 32 + simd_lane; idx < NT * 64; idx += NSG * 32) {
+        float sum = 0.0f;
+        uint t = idx >> 6;
+        uint slot = idx & 63;
+        #pragma unroll
+        for (short sg = 0; sg < NSG; ++sg) {
+            sum += red[sg][t][slot];
+        }
+        uint l = slot >> 1;
+        uint e = slot & 1;
+        uint r = row0 + 8 * t + lane_fm(l);
+        uint m = lane_fn(l) + e;
+        if (r < p.N && m < p.M) {
+            Y[(ulong)m * p.N + r] = sum;
         }
     }
 }
@@ -587,7 +634,7 @@ int main() {
         };
 
         auto pso_k1        = make_pso("q4_g64_gemv_k1");
-        auto pso_thin_mma  = make_pso("q4_g64_thin_mma_m8");
+        auto pso_thin_mma  = make_pso("q4_g64_reg_mma_m8");
         auto pso_gdn_seq   = make_pso("gdn_seq_f32");
         auto pso_gdn_prep  = make_pso("gdn_wy_prep_mma_c32");
         auto pso_gdn_recur = make_pso("gdn_wy_recur_h16_c32");
@@ -636,6 +683,24 @@ int main() {
             uint16_t* xp = (uint16_t*)buf_x.contents;
             for (size_t i = 0; i < 8 * sp.K; ++i) xp[i] = (i & 1) ? 0x3800 : 0xB400; // 0.5h / -0.25h
 
+            // Pack buf_wq_split in Q4_0 split-half nibble layout for q4_g64_reg_mma_m8 parity check!
+            id<MTLBuffer> buf_wq_split = [device newBufferWithLength:wq_bytes options:MTLResourceStorageModeShared];
+            const uint8_t* src_b = (const uint8_t*)buf_wq.contents;
+            uint8_t* dst_b = (uint8_t*)buf_wq_split.contents;
+            for (size_t blk = 0; blk < (size_t)sp.N * (sp.K / 32); ++blk) {
+                const uint8_t* sb_in = src_b + blk * 16;
+                uint8_t* db_out = dst_b + blk * 16;
+                // src_b has w[2j] in lo, w[2j+1] in hi; dst_b wants byte j = (w[j], w[j+16])!
+                uint8_t w32[32];
+                for (int j = 0; j < 16; ++j) {
+                    w32[2 * j]     = sb_in[j] & 0x0F;
+                    w32[2 * j + 1] = sb_in[j] >> 4;
+                }
+                for (int j = 0; j < 16; ++j) {
+                    db_out[j] = (w32[j] & 0x0F) | ((w32[j + 16] & 0x0F) << 4);
+                }
+            }
+
             auto run_k1 = [&]() -> double {
                 struct { uint32_t N, K, M; } params{sp.N, sp.K, 1};
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -661,13 +726,13 @@ int main() {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 [enc setComputePipelineState:pso_thin_mma];
-                [enc setBuffer:buf_wq offset:0 atIndex:0];
+                [enc setBuffer:buf_wq_split offset:0 atIndex:0];
                 [enc setBuffer:buf_sb offset:0 atIndex:1];
                 [enc setBuffer:buf_x  offset:0 atIndex:2];
                 [enc setBuffer:buf_ym offset:0 atIndex:3];
                 [enc setBytes:&params length:sizeof(params) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((sp.N + 63) / 64, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((sp.N + 15) / 16, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc endEncoding];
                 auto s = std::chrono::steady_clock::now();
                 [cb commit];
