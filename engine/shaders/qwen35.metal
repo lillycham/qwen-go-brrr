@@ -266,7 +266,7 @@ kernel void q4_g64_split_gemv_k1(
 // ============================================================================
 // 3B. Q4_G64_SPLIT Register-Direct simdgroup_matrix Thin-GEMM (M = 2..16)
 // ============================================================================
-kernel void q4_g64_split_reg_mma(
+kernel void q4_g64_split_reg_mma_tiled(
     device const uint16_t* W_q   [[buffer(0)]],
     device const half2*    W_sb  [[buffer(1)]],
     device const half*     X     [[buffer(2)]],
