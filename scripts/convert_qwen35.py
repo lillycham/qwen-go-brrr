@@ -7,6 +7,7 @@ an exact layer-by-layer numerical parity reference from mlx-lm on identical weig
 
 from __future__ import annotations
 
+import argparse
 import json
 import struct
 import time
@@ -85,17 +86,22 @@ def pack_sb_half2(scales_f32: np.ndarray, biases_f32: np.ndarray) -> np.ndarray:
 
 def convert_mlx_to_qgb(out_path: Path) -> None:
     t0 = time.perf_counter()
-    print(f"Loading raw MLX tensors from {MLX_DIR / 'model.safetensors'} ...")
-    # Use mlx.core.load so BF16 tensors load cleanly without numpy bf16 issues!
-    weights = mx.load(str(MLX_DIR / "model.safetensors"))
     cfg_raw = json.loads((MLX_DIR / "config.json").read_text())
     tc = cfg_raw["text_config"]
+    quant = cfg_raw.get("quantization", {})
+    if (quant.get("bits"), quant.get("group_size"), quant.get("mode", "affine")) != (4, 64, "affine"):
+        raise ValueError("Expected affine Q4 weights with groups of 64")
+    index = MLX_DIR / "model.safetensors.index.json"
+    shards = set(json.loads(index.read_text())["weight_map"].values()) if index.exists() else {"model.safetensors"}
+    weights = {}
+    for shard in sorted(shards):
+        weights.update(mx.load(str(MLX_DIR / shard)))
 
     def get_f32(k: str) -> np.ndarray:
         return np.array(weights[k].astype(mx.float32), copy=False)
 
     def get_u32(k: str) -> np.ndarray:
-        return np.array(weights[k], copy=False)
+        return np.array(weights.pop(k), copy=False)
 
     # Sanity-check norm conventions in MLX-4bit checkpoint!
     norm0 = get_f32("language_model.model.layers.0.input_layernorm.weight")
@@ -109,7 +115,7 @@ def convert_mlx_to_qgb(out_path: Path) -> None:
     assert norm0.mean() > 0.5, f"Expected pre-folded norm (mean~1), got {norm0.mean()}"
 
     # Collect output tensors: (name, dtype, shape4, payload_bytes, sb_bytes_or_None)
-    entries: list[tuple[str, int, tuple[int, int, int, int], bytes, bytes | None]] = []
+    entries: list[tuple[str, int, tuple[int, int, int, int], bytes | memoryview, memoryview | None]] = []
 
     def add_f32(name: str, arr: np.ndarray) -> None:
         a = np.ascontiguousarray(arr.astype(np.float32))
@@ -119,9 +125,13 @@ def convert_mlx_to_qgb(out_path: Path) -> None:
     def add_q4(name: str, w_u32: np.ndarray, sc_f32: np.ndarray, bi_f32: np.ndarray) -> None:
         N = w_u32.shape[0]
         K = w_u32.shape[1] * 8
-        packed = repack_u32_to_split_half(w_u32)
+        # Bound scratch space for the 248k-row embedding and output matrices.
+        packed = np.empty((N, K // 2), dtype=np.uint8)
+        for start in range(0, N, 4096):
+            rows = slice(start, start + 4096)
+            packed[rows] = repack_u32_to_split_half(w_u32[rows])
         sb = pack_sb_half2(sc_f32, bi_f32)
-        entries.append((name, DTYPE_Q4_G64_SPLIT, (N, K, 1, 1), packed.tobytes(), sb.tobytes()))
+        entries.append((name, DTYPE_Q4_G64_SPLIT, (N, K, 1, 1), memoryview(packed).cast("B"), memoryview(sb).cast("B")))
 
     def add_q4_key(out_name: str, prefix: str) -> None:
         add_q4(out_name, get_u32(f"{prefix}.weight"), get_f32(f"{prefix}.scales"), get_f32(f"{prefix}.biases"))
@@ -134,6 +144,8 @@ def convert_mlx_to_qgb(out_path: Path) -> None:
 
     # 1. Embeddings (tied to lm_head on 4B!) + final norm
     add_q4_key("embed_tokens", "language_model.model.embed_tokens")
+    if not cfg_raw.get("tie_word_embeddings", True):
+        add_q4_key("lm_head", "language_model.lm_head")
     add_f32("final_norm", get_f32("language_model.model.norm.weight"))
 
     # 2. All 32 layers
@@ -332,5 +344,13 @@ def dump_mlx_parity_oracle(out_npz: Path) -> None:
 
 
 if __name__ == "__main__":
-    convert_mlx_to_qgb(ROOT / "models" / "qwen35-4b-q4g64.qgb")
-    dump_mlx_parity_oracle(ROOT / "bench" / "results" / "mlx_parity_ref.npz")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mlx-dir", type=Path, default=MLX_DIR)
+    parser.add_argument("--output", type=Path, default=ROOT / "models" / "qwen35-4b-q4g64.qgb")
+    parser.add_argument("--skip-oracle", action="store_true")
+    args = parser.parse_args()
+    MLX_DIR = args.mlx_dir
+    mx.set_cache_limit(64 * 1024 * 1024)
+    convert_mlx_to_qgb(args.output)
+    if not args.skip_oracle:
+        dump_mlx_parity_oracle(ROOT / "bench" / "results" / "mlx_parity_ref.npz")

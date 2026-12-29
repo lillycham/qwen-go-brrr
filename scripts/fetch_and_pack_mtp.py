@@ -6,6 +6,8 @@ quantize them to Q4_G64_SPLIT with mlx, and build models/qwen35-4b-q4g64-mtp.qgb
 
 from __future__ import annotations
 
+import argparse
+import mmap
 import json
 import struct
 import time
@@ -35,10 +37,15 @@ REV = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
 MTP_CACHE = ROOT / "models" / "qwen35-4b-mtp-bf16.npz"
 
 
+MODEL = "Qwen/Qwen3.5-4B"
+
+
 def hf_range_get(filename: str, start: int, end_inclusive: int) -> bytes:
-    url = f"https://huggingface.co/Qwen/Qwen3.5-4B/resolve/{REV}/{filename}"
+    url = f"https://huggingface.co/{MODEL}/resolve/{REV}/{filename}"
     req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end_inclusive}"})
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        if resp.status != 206:
+            raise ValueError("Server did not honor the range request")
         data = resp.read()
     expected = end_inclusive - start + 1
     assert len(data) == expected, f"Range mismatch {len(data)} != {expected}"
@@ -124,7 +131,8 @@ def quantize_f32_to_q4(arr_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.
 def append_mtp_to_qgb(base_qgb: Path, out_qgb: Path, mtp: dict[str, np.ndarray]) -> None:
     """Read existing .qgb trunk and write a new .qgb with has_mtp=1 and all MTP tensors appended."""
     t0 = time.perf_counter()
-    raw = base_qgb.read_bytes()
+    with base_qgb.open("rb") as src:
+        raw = memoryview(mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ))
     header_fmt = "<4IQ16I2f"
     entry_fmt = "<96s2I4I4Q"
     header_size = struct.calcsize(header_fmt)
@@ -247,9 +255,25 @@ def append_mtp_to_qgb(base_qgb: Path, out_qgb: Path, mtp: dict[str, np.ndarray])
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--size", choices=["4b", "9b"], default="4b")
+    parser.add_argument("--raw-meta", type=Path)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "models")
+    parser.add_argument("--fetch-only", action="store_true")
+    args = parser.parse_args()
+    if args.size == "9b":
+        MODEL = "Qwen/Qwen3.5-9B"
+        REV = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+        if not args.raw_meta:
+            parser.error("Provide --raw-meta with the 9B model.safetensors.index.json directory")
+    RAW_META = args.raw_meta or RAW_META
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"qwen35-{args.size}"
+    MTP_CACHE = args.output_dir / f"{stem}-mtp-bf16.npz"
     mtp = fetch_mtp_bf16()
-    append_mtp_to_qgb(
-        ROOT / "models" / "qwen35-4b-q4g64.qgb",
-        ROOT / "models" / "qwen35-4b-q4g64-mtp.qgb",
-        mtp,
-    )
+    if not args.fetch_only:
+        append_mtp_to_qgb(
+            args.output_dir / f"{stem}-q4g64.qgb",
+            args.output_dir / f"{stem}-q4g64-mtp.qgb",
+            mtp,
+        )
