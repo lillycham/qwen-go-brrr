@@ -10,3 +10,9 @@ bench/results/
 __pycache__/
 *.pyc
 .venv/
+worktrees/
+swarm/board.db
+swarm/board.db-shm
+swarm/board.db-wal
+swarm/locks/
+swarm/gold/
