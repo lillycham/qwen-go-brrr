@@ -332,7 +332,7 @@ struct QgbEngine {
         std::string msl_src((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
         NSError* err = nil;
         MTLCompileOptions* opts = [MTLCompileOptions new];
-        opts.preprocessorMacros = @{@"QGB_THIN_TILES": @(thin_tiles)};
+        opts.preprocessorMacros = @{@"QGB_THIN_TILES": @(thin_tiles), @"QGB_HALF_INPUT": @(chain_greedy ? 1 : 0)};
         // P1 #6 fix: Relaxed math mode preserves -INFINITY/NaN semantics in masked attention & argmax!
         if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeRelaxed;
         auto tc0 = std::chrono::steady_clock::now();

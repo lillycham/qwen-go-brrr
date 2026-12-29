@@ -278,6 +278,9 @@ kernel void q4_g64_split_reg_mma_tiled(
     uint2 tgpig    [[threadgroup_position_in_grid]]
 ) {
     constexpr short NSG = 8;
+#ifndef QGB_HALF_INPUT
+#define QGB_HALF_INPUT 0
+#endif
 #ifndef QGB_THIN_TILES
 #define QGB_THIN_TILES 4
 #endif
@@ -321,8 +324,10 @@ kernel void q4_g64_split_reg_mma_tiled(
         float2 b1_c0 = float2(*(device const half2*)(x_ptr0 + ib * 32 + 16));
         float2 b1_c1 = float2(*(device const half2*)(x_ptr1 + ib * 32 + 16));
 
-        float2 b1s_c0 = b1_c0 * (1.0f / 16.0f);
-        float2 b1s_c1 = b1_c1 * (1.0f / 16.0f);
+        // Keep the low bits of half inputs. Scale only the float path.
+        constexpr float high_scale = QGB_HALF_INPUT ? 1.0f : 1.0f / 16.0f;
+        float2 b1s_c0 = b1_c0 * high_scale;
+        float2 b1s_c1 = b1_c1 * high_scale;
 
         ushort2 q[NT];
         half2  sb[NT];
@@ -341,7 +346,11 @@ kernel void q4_g64_split_reg_mma_tiled(
 
         #pragma unroll
         for (short s = 0; s < 4; ++s) {
+#if QGB_HALF_INPUT
+            simdgroup_half8x8 mb;
+#else
             simdgroup_float8x8 mb;
+#endif
             const bool is_b1 = (s & 1) != 0;
             const bool is_y  = (s >= 2);
             const float2 v0 = is_b1 ? b1s_c0 : b0_c0;
@@ -351,11 +360,18 @@ kernel void q4_g64_split_reg_mma_tiled(
 
             #pragma unroll
             for (short t = 0; t < NT; ++t) {
+#if QGB_HALF_INPUT
+                const ushort2 qq = (q[t] >> (4 * s)) & 0x000Fu;
+                const half2 s2 = half2(sb[t].x);
+                const half2 b2 = half2(sb[t].y);
+                const half2 qh = as_type<half2>(qq | k1024) - half2(1024.0h);
+#else
                 const ushort2 qq = (s < 2) ? q[t] : (q[t] >> 8);
                 const half2 s2 = half2(sb[t].x);
                 const half2 b2 = is_b1 ? half2(sb[t].y * 16.0h) : half2(sb[t].y);
                 const ushort mask = is_b1 ? 0x00F0u : 0x000Fu;
                 const half2 qh = as_type<half2>((qq & mask) | k1024) - half2(1024.0h);
+#endif
                 const half2 h  = fma(qh, s2, b2);
 
                 simdgroup_half8x8 ma;
