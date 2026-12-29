@@ -13,10 +13,11 @@
       };
     in
     {
-      devShells.${system}.default = pkgs.mkShellNoCC {
+      devShells.${system}.default = pkgs.mkShell {
         name = "qwen-go-brrr-dev";
 
         packages = with pkgs; [
+          apple-sdk_15
           cmake
           ninja
           pkg-config
@@ -29,16 +30,13 @@
         ];
 
         shellHook = ''
+          export SDKROOT="${pkgs.apple-sdk_15}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
           if [ -d "/Volumes/Storage/hf" ]; then
             export HF_HOME="/Volumes/Storage/hf"
           else
             export HF_HOME="$PWD/.cache/hf"
           fi
           export UV_CACHE_DIR="$PWD/.cache/uv"
-          export CMAKE_C_COMPILER="/usr/bin/clang"
-          export CMAKE_CXX_COMPILER="/usr/bin/clang++"
-          export CMAKE_OBJCXX_COMPILER="/usr/bin/clang++"
-          export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
         '';
       };
     };
