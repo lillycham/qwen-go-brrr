@@ -1,0 +1,285 @@
+diff --git a/engine/src/qgb_engine.mm b/engine/src/qgb_engine.mm
+index 9f33f15..ea959da 100644
+--- a/engine/src/qgb_engine.mm
++++ b/engine/src/qgb_engine.mm
+@@ -179,6 +179,57 @@ struct QgbEngine {
+     void* mapped = nullptr;
+     size_t mapped_len = 0;
+     id<MTLBuffer> wbuf = nil;
++    id<MTLBuffer> weight_tail = nil;
++    size_t tail_start = SIZE_MAX;
++    size_t tail_base = 0;
++
++    void bind_weight(id<MTLComputeCommandEncoder> enc, size_t offset, NSUInteger index) const {
++        if (offset < tail_start)
++            [enc setBuffer:wbuf offset:offset atIndex:index];
++        else
++            [enc setBuffer:weight_tail offset:offset - tail_base atIndex:index];
++    }
++
++    // A 9B file exceeds the M1's 4 GiB limit for one Metal buffer. Split
++    // between tensors, with a separate mapping for the shared boundary page.
++    bool map_weights(const QgbTensorEntry* entries, size_t count, size_t page_sz,
++                     size_t file_size, size_t limit) {
++        size_t first_len = mapped_len;
++        if (mapped_len > limit) {
++            for (size_t i = 0; i < count; ++i) {
++                size_t off = entries[i].offset;
++                if (off >= mapped_len - limit && off <= limit)
++                    tail_start = std::min(tail_start, off);
++            }
++            if (tail_start == SIZE_MAX) return false;
++            tail_base = tail_start & ~(page_sz - 1);
++            first_len = (tail_start + page_sz - 1) & ~(page_sz - 1);
++            if (first_len > limit || mapped_len - tail_base > limit) return false;
++        }
++        auto fits = [&](uint64_t offset, uint64_t length) {
++            size_t end = offset < tail_start ? std::min(tail_start, file_size) : file_size;
++            return offset <= end && length <= end - offset;
++        };
++        for (size_t i = 0; i < count; ++i) {
++            const auto& e = entries[i];
++            if (!fits(e.offset, e.nbytes) || !fits(e.sb_offset, e.sb_nbytes)) return false;
++        }
++        if (tail_start != SIZE_MAX) {
++            size_t len = mapped_len - tail_base;
++            void* tail = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, tail_base);
++            if (tail == MAP_FAILED) return false;
++            weight_tail = [device newBufferWithBytesNoCopy:tail length:len
++                            options:MTLResourceStorageModeShared
++                            deallocator:^(void* ptr, NSUInteger size) { munmap(ptr, size); }];
++            if (!weight_tail) {
++                munmap(tail, len);
++                return false;
++            }
++        }
++        wbuf = [device newBufferWithBytesNoCopy:mapped length:first_len
++                                        options:MTLResourceStorageModeShared deallocator:nil];
++        return wbuf != nil;
++    }
+ 
+     QgbConfig cfg{};
+     QgbTensorEntry embed_tokens{};
+@@ -316,9 +367,7 @@ struct QgbEngine {
+         if (mapped == MAP_FAILED) return false;
+         madvise(mapped, mapped_len, MADV_WILLNEED);
+ 
+-        wbuf = [device newBufferWithBytesNoCopy:mapped length:mapped_len
+-                                        options:MTLResourceStorageModeShared deallocator:nil];
+-        if (!wbuf) return false;
++        if (st.st_size < (off_t)sizeof(QgbHeader)) return false;
+ 
+         const QgbHeader* hdr = reinterpret_cast<const QgbHeader*>(mapped);
+         if (hdr->magic != kQgbMagic || hdr->version != kQgbVersion) return false;
+@@ -338,6 +387,11 @@ struct QgbEngine {
+         const QgbTensorEntry* entries = reinterpret_cast<const QgbTensorEntry*>(
+             reinterpret_cast<const uint8_t*>(mapped) + sizeof(QgbHeader));
+ 
++        if (hdr->num_tensors > (st.st_size - sizeof(QgbHeader)) / sizeof(QgbTensorEntry) ||
++            !map_weights(entries, hdr->num_tensors, page_sz, st.st_size, device.maxBufferLength)) {
++            std::fprintf(stderr, "error: cannot map QGB tensors into Metal buffers\n");
++            return false;
++        }
+         std::unordered_map<std::string, QgbTensorEntry> tmap;
+         for (uint32_t i = 0; i < hdr->num_tensors; ++i) {
+             if (entries[i].dtype == TensorDtype::Q4_G64_SPLIT && (entries[i].shape[1] % 64) != 0) {
+@@ -355,7 +409,7 @@ struct QgbEngine {
+         };
+ 
+         embed_tokens = must_get("embed_tokens");
+-        lm_head      = (!cfg.tie_word_embeddings && tmap.count("lm_head")) ? must_get("lm_head") : embed_tokens;
++        lm_head      = cfg.tie_word_embeddings ? embed_tokens : must_get("lm_head");
+         final_norm   = must_get("final_norm");
+ 
+         layers.resize(cfg.num_hidden_layers);
+@@ -515,7 +569,7 @@ struct QgbEngine {
+             ConvReplayParams cp{0, 8192, 12352, rs_pend, 0};
+             [enc setComputePipelineState:pso_conv1d_rep];
+             [enc setBuffer:buf_proj offset:0 atIndex:0];
+-            [enc setBuffer:wbuf offset:layers[i].conv1d.offset atIndex:1];
++            bind_weight(enc, layers[i].conv1d.offset, 1);
+             [enc setBuffer:conv_hists[sub] offset:0 atIndex:2];
+             [enc setBuffer:buf_Q offset:0 atIndex:3];
+             [enc setBuffer:buf_K offset:0 atIndex:4];
+@@ -678,8 +732,8 @@ struct QgbEngine {
+         LinearParams lp{w.shape[0], w.shape[1], M, add_res ? 1u : 0u};
+         if (M == 1) {
+             [enc setComputePipelineState:pso_gemv_k1];
+-            [enc setBuffer:wbuf offset:w.offset atIndex:0];
+-            [enc setBuffer:wbuf offset:w.sb_offset atIndex:1];
++            bind_weight(enc, w.offset, 0);
++            bind_weight(enc, w.sb_offset, 1);
+             [enc setBuffer:x_h16 offset:x_off atIndex:2];
+             [enc setBuffer:y_f32 offset:y_off atIndex:3];
+             [enc setBuffer:(res_f32 ? res_f32 : y_f32) offset:(res_f32 ? res_off : y_off) atIndex:4];
+@@ -688,8 +742,8 @@ struct QgbEngine {
+                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+         } else if (M <= 16) {
+             [enc setComputePipelineState:pso_reg_mma];
+-            [enc setBuffer:wbuf offset:w.offset atIndex:0];
+-            [enc setBuffer:wbuf offset:w.sb_offset atIndex:1];
++            bind_weight(enc, w.offset, 0);
++            bind_weight(enc, w.sb_offset, 1);
+             [enc setBuffer:x_h16 offset:x_off atIndex:2];
+             [enc setBuffer:y_f32 offset:y_off atIndex:3];
+             [enc setBuffer:(res_f32 ? res_f32 : y_f32) offset:(res_f32 ? res_off : y_off) atIndex:4];
+@@ -698,8 +752,8 @@ struct QgbEngine {
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+         } else {
+             [enc setComputePipelineState:pso_gemm_prefill];
+-            [enc setBuffer:wbuf offset:w.offset atIndex:0];
+-            [enc setBuffer:wbuf offset:w.sb_offset atIndex:1];
++            bind_weight(enc, w.offset, 0);
++            bind_weight(enc, w.sb_offset, 1);
+             [enc setBuffer:x_h16 offset:x_off atIndex:2];
+             [enc setBuffer:y_f32 offset:y_off atIndex:3];
+             [enc setBuffer:(res_f32 ? res_f32 : y_f32) offset:(res_f32 ? res_off : y_off) atIndex:4];
+@@ -725,7 +779,7 @@ struct QgbEngine {
+         };
+         [enc setComputePipelineState:pso_attn_prep_q];
+         [enc setBuffer:buf_proj offset:0 atIndex:0];
+-        [enc setBuffer:wbuf offset:q_norm.offset atIndex:1];
++        bind_weight(enc, q_norm.offset, 1);
+         [enc setBuffer:buf_Q offset:0 atIndex:2];
+         [enc setBuffer:buf_gate_h16 offset:0 atIndex:3];
+         [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+@@ -734,7 +788,7 @@ struct QgbEngine {
+ 
+         [enc setComputePipelineState:pso_attn_prep_kv_q4];
+         [enc setBuffer:buf_proj offset:0 atIndex:0];
+-        [enc setBuffer:wbuf offset:k_norm.offset atIndex:1];
++        bind_weight(enc, k_norm.offset, 1);
+         [enc setBuffer:kv.k_q offset:0 atIndex:2];
+         [enc setBuffer:kv.k_sb offset:0 atIndex:3];
+         [enc setBuffer:kv.v_q offset:0 atIndex:4];
+@@ -829,8 +883,8 @@ struct QgbEngine {
+         {
+             EmbedParams ep{T, D, D / 32, D / 64};
+             [enc setComputePipelineState:pso_embed];
+-            [enc setBuffer:wbuf offset:embed_tokens.offset atIndex:0];
+-            [enc setBuffer:wbuf offset:embed_tokens.sb_offset atIndex:1];
++            bind_weight(enc, embed_tokens.offset, 0);
++            bind_weight(enc, embed_tokens.sb_offset, 1);
+             [enc setBuffer:buf_ids offset:0 atIndex:2];
+             [enc setBuffer:buf_x offset:0 atIndex:3];
+             [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+@@ -847,7 +901,7 @@ struct QgbEngine {
+                 [enc setComputePipelineState:pso_rmsnorm];
+                 [enc setBuffer:buf_x offset:0 atIndex:0];
+                 [enc setBuffer:buf_x offset:0 atIndex:1];
+-                [enc setBuffer:wbuf offset:L.input_norm.offset atIndex:2];
++                bind_weight(enc, L.input_norm.offset, 2);
+                 [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+                 [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+@@ -865,7 +919,7 @@ struct QgbEngine {
+                     ConvReplayParams cp{T, 8192, 12352, rs_pend, keep ? 1u : 0u};
+                     [enc setComputePipelineState:pso_conv1d_rep];
+                     [enc setBuffer:buf_proj offset:0 atIndex:0];
+-                    [enc setBuffer:wbuf offset:L.conv1d.offset atIndex:1];
++                    bind_weight(enc, L.conv1d.offset, 1);
+                     [enc setBuffer:conv_hists[sub] offset:0 atIndex:2];
+                     [enc setBuffer:buf_Q offset:0 atIndex:3];
+                     [enc setBuffer:dst_K offset:0 atIndex:4];
+@@ -885,8 +939,8 @@ struct QgbEngine {
+ 
+                     [enc setComputePipelineState:pso_gates];
+                     [enc setBuffer:buf_proj offset:0 atIndex:0];
+-                    [enc setBuffer:wbuf offset:L.A_log.offset atIndex:1];
+-                    [enc setBuffer:wbuf offset:L.dt_bias.offset atIndex:2];
++                    bind_weight(enc, L.A_log.offset, 1);
++                    bind_weight(enc, L.dt_bias.offset, 2);
+                     [enc setBuffer:dst_G offset:0 atIndex:3];
+                     [enc setBuffer:dst_B offset:0 atIndex:4];
+                     [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+@@ -918,7 +972,7 @@ struct QgbEngine {
+                     [enc setComputePipelineState:pso_gated_norm];
+                     [enc setBuffer:buf_O offset:0 atIndex:0];
+                     [enc setBuffer:buf_proj offset:0 atIndex:1];
+-                    [enc setBuffer:wbuf offset:L.gdn_norm.offset atIndex:2];
++                    bind_weight(enc, L.gdn_norm.offset, 2);
+                     [enc setBuffer:buf_mid_h16 offset:0 atIndex:3];
+                     [enc setBytes:&gn length:sizeof(gn) atIndex:4];
+                     [enc dispatchThreadgroups:MTLSizeMake(cfg.linear_num_value_heads, T, 1)
+@@ -937,7 +991,7 @@ struct QgbEngine {
+                 [enc setComputePipelineState:pso_rmsnorm];
+                 [enc setBuffer:buf_x offset:0 atIndex:0];
+                 [enc setBuffer:buf_x offset:0 atIndex:1];
+-                [enc setBuffer:wbuf offset:L.post_norm.offset atIndex:2];
++                bind_weight(enc, L.post_norm.offset, 2);
+                 [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+                 [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+@@ -962,7 +1016,7 @@ struct QgbEngine {
+             [enc setComputePipelineState:pso_rmsnorm];
+             [enc setBuffer:buf_x offset:0 atIndex:0];
+             [enc setBuffer:buf_x offset:0 atIndex:1];
+-            [enc setBuffer:wbuf offset:final_norm.offset atIndex:2];
++            bind_weight(enc, final_norm.offset, 2);
+             [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+@@ -982,7 +1036,7 @@ struct QgbEngine {
+             [enc setComputePipelineState:pso_rmsnorm];
+             [enc setBuffer:buf_x offset:last_off atIndex:0];
+             [enc setBuffer:buf_x offset:last_off atIndex:1];
+-            [enc setBuffer:wbuf offset:final_norm.offset atIndex:2];
++            bind_weight(enc, final_norm.offset, 2);
+             [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+@@ -1086,12 +1140,12 @@ struct QgbEngine {
+         {
+             MtpConcatParams mp{T, D, D / 32, D / 64, cfg.rms_norm_eps};
+             [enc setComputePipelineState:pso_mtp_concat];
+-            [enc setBuffer:wbuf offset:embed_tokens.offset atIndex:0];
+-            [enc setBuffer:wbuf offset:embed_tokens.sb_offset atIndex:1];
++            bind_weight(enc, embed_tokens.offset, 0);
++            bind_weight(enc, embed_tokens.sb_offset, 1);
+             [enc setBuffer:buf_ids offset:0 atIndex:2];
+             [enc setBuffer:buf_mtp_x offset:0 atIndex:3];
+-            [enc setBuffer:wbuf offset:mtp.pre_fc_norm_emb.offset atIndex:4];
+-            [enc setBuffer:wbuf offset:mtp.pre_fc_norm_hid.offset atIndex:5];
++            bind_weight(enc, mtp.pre_fc_norm_emb.offset, 4);
++            bind_weight(enc, mtp.pre_fc_norm_hid.offset, 5);
+             [enc setBuffer:buf_mtp_in offset:0 atIndex:6];
+             [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+@@ -1106,7 +1160,7 @@ struct QgbEngine {
+             [enc setComputePipelineState:pso_rmsnorm];
+             [enc setBuffer:buf_mtp_x offset:0 atIndex:0];
+             [enc setBuffer:buf_mtp_x offset:0 atIndex:1];
+-            [enc setBuffer:wbuf offset:mtp.input_norm.offset atIndex:2];
++            bind_weight(enc, mtp.input_norm.offset, 2);
+             [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+@@ -1119,7 +1173,7 @@ struct QgbEngine {
+             [enc setComputePipelineState:pso_rmsnorm];
+             [enc setBuffer:buf_mtp_x offset:0 atIndex:0];
+             [enc setBuffer:buf_mtp_x offset:0 atIndex:1];
+-            [enc setBuffer:wbuf offset:mtp.post_norm.offset atIndex:2];
++            bind_weight(enc, mtp.post_norm.offset, 2);
+             [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+@@ -1145,7 +1199,7 @@ struct QgbEngine {
+             [enc setComputePipelineState:pso_rmsnorm];
+             [enc setBuffer:buf_mtp_x offset:last_off atIndex:0];
+             [enc setBuffer:buf_mtp_x offset:last_off atIndex:1];
+-            [enc setBuffer:wbuf offset:mtp.final_norm.offset atIndex:2];
++            bind_weight(enc, mtp.final_norm.offset, 2);
+             [enc setBuffer:buf_x_h16 offset:0 atIndex:3];
+             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+@@ -1155,8 +1209,8 @@ struct QgbEngine {
+             if (use_short) {
+                 ShortlistParams slp{n_shortlist, kSpecStart, kSpecCount, D};
+                 [enc setComputePipelineState:pso_shortlist_k1];
+-                [enc setBuffer:wbuf offset:lm_head.offset atIndex:0];
+-                [enc setBuffer:wbuf offset:lm_head.sb_offset atIndex:1];
++                bind_weight(enc, lm_head.offset, 0);
++                bind_weight(enc, lm_head.sb_offset, 1);
+                 [enc setBuffer:buf_x_h16 offset:0 atIndex:2];
+                 [enc setBuffer:buf_short_logits offset:0 atIndex:3];
+                 [enc setBytes:&slp length:sizeof(slp) atIndex:4];
