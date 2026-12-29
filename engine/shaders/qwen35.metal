@@ -301,10 +301,9 @@ kernel void q4_g64_split_reg_mma(
         sb_ptr[t] = W_sb + (ulong)r * n_grp64;
     }
 
+    // Duplicate the last valid input for tail columns. Only valid columns reach Y.
     const uint m_c0 = m0 + (uint)fn;
     const uint m_c1 = m0 + (uint)fn + 1;
-    const bool valid_c0 = (m_c0 < p.M);
-    const bool valid_c1 = (m_c1 < p.M);
     device const half* x_ptr0 = X + (ulong)min(m_c0, p.M - 1) * p.K + 2 * fm;
     device const half* x_ptr1 = X + (ulong)min(m_c1, p.M - 1) * p.K + 2 * fm;
 
@@ -317,10 +316,10 @@ kernel void q4_g64_split_reg_mma(
     for (uint ib = simd_id; ib < n_blk32; ib += NSG) {
         uint g = ib >> 1;
 
-        float2 b0_c0 = valid_c0 ? float2(*(device const half2*)(x_ptr0 + ib * 32))      : float2(0.0f);
-        float2 b0_c1 = valid_c1 ? float2(*(device const half2*)(x_ptr1 + ib * 32))      : float2(0.0f);
-        float2 b1_c0 = valid_c0 ? float2(*(device const half2*)(x_ptr0 + ib * 32 + 16)) : float2(0.0f);
-        float2 b1_c1 = valid_c1 ? float2(*(device const half2*)(x_ptr1 + ib * 32 + 16)) : float2(0.0f);
+        float2 b0_c0 = float2(*(device const half2*)(x_ptr0 + ib * 32));
+        float2 b0_c1 = float2(*(device const half2*)(x_ptr1 + ib * 32));
+        float2 b1_c0 = float2(*(device const half2*)(x_ptr0 + ib * 32 + 16));
+        float2 b1_c1 = float2(*(device const half2*)(x_ptr1 + ib * 32 + 16));
 
         float2 b1s_c0 = b1_c0 * (1.0f / 16.0f);
         float2 b1s_c1 = b1_c1 * (1.0f / 16.0f);
