@@ -150,7 +150,7 @@ struct QgbEngine {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
-    bool is_apple9 = false;
+    uint32_t thin_tiles = 4;
 
     // Pipelines
     id<MTLComputePipelineState> pso_embed = nil;
@@ -267,7 +267,9 @@ struct QgbEngine {
 
         device = MTLCreateSystemDefaultDevice();
         if (!device) return false;
-        is_apple9 = [device supportsFamily:MTLGPUFamilyApple9];
+        // M1 benefits from a wider tile. Keep the smaller register footprint on M4.
+        if ([device supportsFamily:MTLGPUFamilyApple7] && ![device supportsFamily:MTLGPUFamilyApple8])
+            thin_tiles = 6;
         queue = [device newCommandQueue];
 
         std::ifstream sf(shader_path);
@@ -275,6 +277,7 @@ struct QgbEngine {
         std::string msl_src((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
         NSError* err = nil;
         MTLCompileOptions* opts = [MTLCompileOptions new];
+        opts.preprocessorMacros = @{@"QGB_THIN_TILES": @(thin_tiles)};
         // P1 #6 fix: Relaxed math mode preserves -INFINITY/NaN semantics in masked attention & argmax!
         if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeRelaxed;
         auto tc0 = std::chrono::steady_clock::now();
@@ -694,7 +697,8 @@ struct QgbEngine {
             [enc setBuffer:y_f32 offset:y_off atIndex:3];
             [enc setBuffer:(res_f32 ? res_f32 : y_f32) offset:(res_f32 ? res_off : y_off) atIndex:4];
             [enc setBytes:&lp length:sizeof(lp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + 31) / 32, (M + 7) / 8, 1)
+            const uint32_t rows = 8 * thin_tiles;
+            [enc dispatchThreadgroups:MTLSizeMake((w.shape[0] + rows - 1) / rows, (M + 7) / 8, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             [enc setComputePipelineState:pso_gemm_prefill];
