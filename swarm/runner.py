@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import json
@@ -105,8 +106,8 @@ def remote_m1_gpu_lock(m1_host: str, lock_dir: str = "/tmp/qgb_swarm_m1_gpu.lock
         )
 
 
-def ensure_verifier_worktree(cfg: SwarmConfig, commit_ref: str) -> Path:
-    wt = cfg.worktrees_dir / "_verifier"
+def ensure_worktree_at(cfg: SwarmConfig, name: str, commit_ref: str) -> Path:
+    wt = cfg.worktrees_dir / name
     cfg.worktrees_dir.mkdir(parents=True, exist_ok=True)
     if not wt.exists():
         res = _run(
@@ -114,14 +115,39 @@ def ensure_verifier_worktree(cfg: SwarmConfig, commit_ref: str) -> Path:
             timeout=60,
         )
         if res.returncode != 0:
-            raise RuntimeError(f"Failed creating verifier worktree: {res.stderr}")
+            raise RuntimeError(f"Failed creating worktree {name}: {res.stderr}")
     else:
         _run(["git", "-C", str(wt), "reset", "--hard"], timeout=30)
         _run(["git", "-C", str(wt), "clean", "-fd"], timeout=30)
         res = _run(["git", "-C", str(wt), "checkout", "--detach", commit_ref], timeout=30)
         if res.returncode != 0:
-            raise RuntimeError(f"Failed checking out {commit_ref} in verifier worktree: {res.stderr}")
+            raise RuntimeError(f"Failed checking out {commit_ref} in {name}: {res.stderr}")
     return wt
+
+
+def ensure_verifier_worktree(cfg: SwarmConfig, commit_ref: str) -> Path:
+    return ensure_worktree_at(cfg, "_verifier", commit_ref)
+
+
+def ensure_control_build(cfg: SwarmConfig) -> tuple[Path | None, Path | None]:
+    """Build (or reuse cached) `swarm-best` binary+shader in `worktrees/_control` for M4 interleaved pairing."""
+    rev = _run(["git", "-C", str(cfg.repo_root), "rev-parse", "--verify", cfg.shared_branch], timeout=15)
+    if rev.returncode != 0:
+        return None, None
+    sha = rev.stdout.strip()
+    wt = cfg.worktrees_dir / "_control"
+    stamp = wt / "build" / "verifier" / ".sha"
+    binary = wt / "build" / "verifier" / "qgb_engine"
+    shader = wt / "engine" / "shaders" / "qwen35.metal"
+    if binary.exists() and shader.exists() and stamp.exists() and stamp.read_text().strip() == sha:
+        return binary, shader
+    wt = ensure_worktree_at(cfg, "_control", sha)
+    ok, binary, _, err = build_candidate(wt)
+    if not ok:
+        print(f"[BenchmarkBot] Warning: control build failed ({err[:200]}); running unpaired M4", flush=True)
+        return None, None
+    stamp.write_text(sha)
+    return binary, wt / "engine" / "shaders" / "qwen35.metal"
 
 
 def build_candidate(worktree: Path) -> tuple[bool, Path, list[str], str]:
@@ -188,6 +214,8 @@ def run_on_m4(
     record_gold: bool,
     skip_long: bool,
     logit_probe_cmd: str,
+    control_binary: Path | None = None,
+    control_shader: Path | None = None,
 ) -> dict[str, Any]:
     model_path = ckpt.resolve_local()
     if model_path is None:
@@ -216,6 +244,8 @@ def run_on_m4(
         "--max-logit-diff", str(cfg.max_logit_diff),
         "--max-kl-div", str(cfg.max_kl_div),
     ]
+    if control_binary and control_shader and not record_gold:
+        cmd.extend(["--control-binary", str(control_binary), "--control-shader", str(control_shader)])
     if record_gold:
         cmd.append("--record-gold")
     if skip_long:
@@ -314,6 +344,43 @@ def run_on_m1(
         return json.loads(lines[-1])
 
 
+def run_dual_devices(
+    cfg: SwarmConfig,
+    binary: Path,
+    shader: Path,
+    ckpt: CheckpointSpec,
+    short_prompts: Path,
+    long_prompts: Path,
+    devices: set[str],
+    record_gold: bool,
+    skip_long: bool,
+    logit_probe_cmd: str,
+    control_binary: Path | None = None,
+    control_shader: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run M4 (local, interleaved paired control) and M1 (remote SSH) concurrently on their independent GPUs/locks."""
+    run_m4 = "m4" in devices
+    run_m1 = "m1" in devices
+    if run_m4 and run_m1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f4 = pool.submit(
+                run_on_m4, cfg, binary, shader, ckpt, short_prompts, long_prompts,
+                record_gold, skip_long, logit_probe_cmd, control_binary, control_shader,
+            )
+            f1 = pool.submit(run_on_m1, cfg, binary, shader, ckpt, short_prompts, long_prompts, record_gold, skip_long)
+            return f4.result(), f1.result()
+    m4_res = (
+        run_on_m4(
+            cfg, binary, shader, ckpt, short_prompts, long_prompts,
+            record_gold, skip_long, logit_probe_cmd, control_binary, control_shader,
+        )
+        if run_m4
+        else {"skipped": True}
+    )
+    m1_res = run_on_m1(cfg, binary, shader, ckpt, short_prompts, long_prompts, record_gold, skip_long) if run_m1 else {"skipped": True}
+    return m4_res, m1_res
+
+
 def _extract_bm_fields(
     m4: dict[str, Any] | None,
     m1: dict[str, Any] | None,
@@ -357,34 +424,69 @@ def _extract_bm_fields(
     return out
 
 
+def _paired_m4_gain(bm_row: dict[str, Any]) -> tuple[float | None, int, int]:
+    raw = bm_row.get("raw") or {}
+    pc = ((raw.get("m4") or {}).get("short") or {}).get("paired_control") or {}
+    gain = (pc.get("tps_gain_pct") or {}).get("median")
+    return (float(gain) if gain is not None else None), int(pc.get("wins", 0)), int(pc.get("trials", 0))
+
+
 def should_promote(
     board: SwarmBoard,
     cfg: SwarmConfig,
     bm_row: dict[str, Any],
 ) -> tuple[bool, str]:
-    """Decide whether a verified benchmark earns a fast-forward/merge onto `swarm-best`."""
+    """Decide whether a verified benchmark earns a fast-forward/merge onto `swarm-best`.
+
+    Uses thermal-invariant interleaved M4 paired delta vs `swarm-best` when available,
+    so fanless M4 Air thermal throttling never falsely rejects genuine wins.
+    """
     if not bm_row.get("fidelity_pass"):
         return False, "fidelity gate failed"
 
     ckpt = bm_row["checkpoint"]
-    baseline = board.get_baseline(ckpt)
     prev_best = board.get_best_benchmark(ckpt)
     tol = -abs(cfg.regression_tolerance_pct)
+    m4_paired, m4_wins, m4_trials = _paired_m4_gain(bm_row)
 
-    # Guard: never regress either device below baseline beyond tolerance
-    for dev in ("m4", "m1"):
-        delta = bm_row.get(f"{dev}_delta_tps_pct")
-        if delta is not None and delta < tol:
-            return False, f"{dev.upper()} decode regressed {delta:+.2f}% vs baseline (limit {tol:+.2f}%)"
+    # Guard: never regress M4 (paired vs swarm-best when available) or M1 (vs baseline) beyond tolerance
+    if m4_paired is not None:
+        if m4_paired < tol:
+            return False, f"M4 paired vs swarm-best regressed {m4_paired:+.2f}% ({m4_wins}/{m4_trials} wins, limit {tol:+.2f}%)"
+    else:
+        d4 = bm_row.get("m4_delta_tps_pct")
+        if d4 is not None and d4 < tol:
+            return False, f"M4 decode regressed {d4:+.2f}% vs baseline (limit {tol:+.2f}%)"
+
+    d1 = bm_row.get("m1_delta_tps_pct")
+    if d1 is not None and d1 < tol:
+        return False, f"M1 decode regressed {d1:+.2f}% vs baseline (limit {tol:+.2f}%)"
 
     if not prev_best:
         return True, "first verified record"
+
+    # Also check M1 did not regress vs prev_best by more than tolerance
+    prev_m1 = prev_best.get("m1_short_tps")
+    cur_m1 = bm_row.get("m1_short_tps")
+    m1_vs_best = (100.0 * (cur_m1 / prev_m1 - 1.0)) if (prev_m1 and cur_m1 and prev_m1 > 0) else None
+    if m1_vs_best is not None and m1_vs_best < tol:
+        return False, f"M1 regressed {m1_vs_best:+.2f}% vs current best ({cur_m1:.2f} vs {prev_m1:.2f})"
+
+    # Paired promotion criteria (thermal-free M4 + rock-steady M1):
+    m4_win = (m4_paired is not None and m4_paired >= 0.4 and m4_wins >= max(3, (m4_trials + 1) // 2 + 1))
+    m1_win = (m1_vs_best is not None and m1_vs_best >= 0.35)
+    if m4_win or m1_win:
+        parts = []
+        if m4_paired is not None:
+            parts.append(f"M4 paired {m4_paired:+.2f}% ({m4_wins}/{m4_trials})")
+        if m1_vs_best is not None:
+            parts.append(f"M1 {m1_vs_best:+.2f}% vs best")
+        return True, "paired improvement: " + ", ".join(parts)
 
     new_score = bm_row.get("combined_score") or 0.0
     old_score = prev_best.get("combined_score") or 0.0
     beats_combined = new_score > old_score + 1e-4
 
-    # Check if strictly advances Pareto frontier (beats all existing on M4 or M1 while staying pareto-optimal)
     advances_pareto = bool(bm_row.get("pareto_frontier")) and (
         (bm_row.get("m4_short_tps") or 0) > (prev_best.get("m4_short_tps") or 0) * 1.003
         or (bm_row.get("m1_short_tps") or 0) > (prev_best.get("m1_short_tps") or 0) * 1.003
@@ -398,7 +500,10 @@ def should_promote(
         return True, f"new best combined M1+M4 score ({new_score:.4f} vs {old_score:.4f})"
     if advances_pareto:
         return True, "strictly advanced M1 vs M4 Pareto frontier"
-    return False, f"combined score {new_score:.4f} <= current best {old_score:.4f}"
+    detail = f"M4 paired {m4_paired:+.2f}% ({m4_wins}/{m4_trials})" if m4_paired is not None else f"score {new_score:.4f} <= {old_score:.4f}"
+    if m1_vs_best is not None:
+        detail += f", M1 {m1_vs_best:+.2f}% vs best"
+    return False, f"no clear gain ({detail})"
 
 
 def promote_to_swarm_best(cfg: SwarmConfig, commit_hash: str) -> tuple[bool, str]:
@@ -461,12 +566,24 @@ def format_bot_report(
         fid = "PASS" if r["fidelity_pass"] else "FAIL"
         if r.get("exact_match_pct") is not None:
             fid += f" ({r['exact_match_pct']:.1f}%)"
-        m4_dec = f"{_f(r['m4_short_tps'], ' t/s')} ({_d(r['m4_delta_tps_pct'])})"
+        m4_paired, m4_wins, m4_trials = _paired_m4_gain(r)
+        if m4_paired is not None:
+            m4_dec = f"{_f(r['m4_short_tps'], ' t/s')} (**{m4_paired:+.2f}%** paired {m4_wins}/{m4_trials})"
+        else:
+            m4_dec = f"{_f(r['m4_short_tps'], ' t/s')} ({_d(r['m4_delta_tps_pct'])})"
         m4_ttft = f"{_f(r['m4_short_ttft_ms'], 'ms')} / {_f(r['m4_long_ttft_ms'], 'ms')}"
         m1_dec = f"{_f(r['m1_short_tps'], ' t/s')} ({_d(r['m1_delta_tps_pct'])})"
         m1_ttft = f"{_f(r['m1_short_ttft_ms'], 'ms')} / {_f(r['m1_long_ttft_ms'], 'ms')}"
         score = f"{r['combined_score']:.4f}" if r.get("combined_score") is not None else "n/a"
         lines.append(f"| `{r['checkpoint'].upper()}` | {fid} | {m4_dec} | {m4_ttft} | {m1_dec} | {m1_ttft} | {score} |")
+        raw = r.get("raw") or {}
+        sf_notes = []
+        for dev in ("m4", "m1"):
+            sf = (raw.get(dev) or {}).get("short_fidelity")
+            if sf and sf.get("cand_spec_vs_serial") is not None:
+                sf_notes.append(f"{dev.upper()} spec==serial `{sf['cand_spec_vs_serial']}` (base `{sf['base_spec_vs_serial']}`, serial_ok={sf['serial_pass']})")
+        if sf_notes:
+            lines.append(f"> `{r['checkpoint'].upper()}` gate detail: " + " | ".join(sf_notes))
 
     lines.append("")
     if warnings:
@@ -523,21 +640,20 @@ def process_candidate(
     target_ckpts = [c for c in cand.get("checkpoints", ["4b", "9b"]) if c in cfg.checkpoints]
     if not target_ckpts:
         target_ckpts = ["4b"]
+    # Run 9b (short-only by default) BEFORE 4b (short + 4K long) so both 9b and 4b short
+    # decode timings are measured while fanless M4 Air is cool, before heavy 4K prefill runs.
+    target_ckpts.sort(key=lambda c: 0 if c == "9b" else 1)
 
     bm_rows: list[dict[str, Any]] = []
     promote_votes: list[tuple[bool, str]] = []
+    ctrl_bin, ctrl_shader = ensure_control_build(cfg) if "m4" in devices else (None, None)
 
     for ck_key in target_ckpts:
         ckpt = cfg.checkpoints[ck_key]
-        m4_res = (
-            run_on_m4(cfg, binary, shader, ckpt, short_p, long_p, False, skip_long, logit_probe_cmd)
-            if "m4" in devices
-            else {"skipped": True}
-        )
-        m1_res = (
-            run_on_m1(cfg, binary, shader, ckpt, short_p, long_p, False, skip_long)
-            if "m1" in devices
-            else {"skipped": True}
+        ck_skip_long = skip_long or (ck_key == "9b")
+        m4_res, m1_res = run_dual_devices(
+            cfg, binary, shader, ckpt, short_p, long_p, devices, False, ck_skip_long, logit_probe_cmd,
+            control_binary=ctrl_bin, control_shader=ctrl_shader,
         )
         if m4_res.get("skipped") and m1_res.get("skipped"):
             continue
@@ -570,8 +686,16 @@ def process_candidate(
 
     all_pass = all(r["fidelity_pass"] for r in bm_rows)
     any_promote = all_pass and any(v[0] for v in promote_votes)
-    # Also ensure no checkpoint regressed below baseline
-    regressed = [r["checkpoint"] for r in bm_rows if (r.get("m4_delta_tps_pct") or 0) < -cfg.regression_tolerance_pct or (r.get("m1_delta_tps_pct") or 0) < -cfg.regression_tolerance_pct]
+    # Guard against regression on any checkpoint (using thermal-invariant M4 paired delta when available)
+    regressed = []
+    for r in bm_rows:
+        m4_p, _, _ = _paired_m4_gain(r)
+        m4_chk = m4_p if m4_p is not None else r.get("m4_delta_tps_pct")
+        m1_chk = r.get("m1_delta_tps_pct")
+        if (m4_chk is not None and m4_chk < -cfg.regression_tolerance_pct) or (
+            m1_chk is not None and m1_chk < -cfg.regression_tolerance_pct
+        ):
+            regressed.append(r["checkpoint"])
     if regressed:
         any_promote = False
         promote_reason = f"blocked by regression on checkpoints {regressed}"
@@ -661,15 +785,8 @@ def record_baseline(
         if ck_key not in cfg.checkpoints:
             continue
         ckpt = cfg.checkpoints[ck_key]
-        m4_res = (
-            run_on_m4(cfg, binary, shader, ckpt, short_p, long_p, True, skip_long, logit_probe_cmd)
-            if "m4" in devices
-            else {"skipped": True}
-        )
-        m1_res = (
-            run_on_m1(cfg, binary, shader, ckpt, short_p, long_p, True, skip_long)
-            if "m1" in devices
-            else {"skipped": True}
+        m4_res, m1_res = run_dual_devices(
+            cfg, binary, shader, ckpt, short_p, long_p, devices, True, skip_long, logit_probe_cmd
         )
         if m4_res.get("skipped") and m1_res.get("skipped"):
             continue
@@ -723,6 +840,7 @@ def main() -> int:
     p.add_argument("--once", action="store_true", help="Process at most one queued candidate and exit")
     p.add_argument("--daemon", action="store_true", help="Run continuously processing queued candidates")
     p.add_argument("--poll-interval", type=float, default=4.0)
+    p.add_argument("--cooldown", type=float, default=12.0, help="Cool-down seconds between candidates")
     args = p.parse_args()
 
     cfg = load_config(args.config)
@@ -753,6 +871,8 @@ def main() -> int:
                 process_candidate(board, cfg, cand, devices, args.skip_long, args.logit_probe_cmd)
                 if args.once:
                     break
+                if args.cooldown > 0 and not STOP_REQUESTED:
+                    time.sleep(args.cooldown)
             else:
                 if args.once:
                     print("[BenchmarkBot] Queue empty.")

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Live Spectator Dashboard for the 5-hour multi-model qwen-go-brrr swarm run.
+"""Live lab notebook for the multi-model qwen-go-brrr swarm run.
 
-Zero external dependencies (pure Python 3 stdlib ThreadingHTTPServer + Server-Sent Events).
-Serves a sleek, offline-capable dark-mode Lab Notebook web UI with:
-  - Editable Pinned Metal Bottleneck Banner
-  - Live M1 vs M4 tok/s & TTFT progression charts + M1-vs-M4 Pareto frontier plot
-  - Ranked M1 vs M4 Leaderboard linked to git commits & threads
-  - Real-time chronological Live Feed with color-coded badges per model family
-  - Thread Inspector drawer with operator steering reply box & git commit diff preview
+Pure Python 3 stdlib (ThreadingHTTPServer and Server-Sent Events). The page is one
+self-contained document with no external assets, so it works offline. It shows:
+  - 4B and 9B bests on M4 and M1, and what BenchmarkBot is running now
+  - Decode, TTFT and M1-vs-M4 Pareto charts drawn as inline SVG
+  - Leaderboard and benchmark readouts with the thermal-invariant M4 paired gain
+  - The dialogue as a chronological feed or as threads, with an operator reply form
+  - Editable pinned bottlenecks and a tinted `git show` view
 
 Usage:
   python3 -m swarm.viewer [--host 127.0.0.1] [--port 8765] [--db swarm/board.db]
@@ -31,876 +31,1194 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from swarm.board import SwarmBoard
-from swarm.config import AGENT_PROFILES, DEFAULT_DB_PATH, REPO_ROOT
+from swarm.config import AGENT_PROFILES, DEFAULT_AGENTS, DEFAULT_DB_PATH, REPO_ROOT
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
+
+
+MAX_DIFF_CHARS = 400_000
+
+
+def _git(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(REPO_ROOT), *args],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=10,
+    )
 
 
 def _safe_git_show(sha: str) -> dict[str, Any]:
     if not SHA_RE.match(sha):
         return {"error": "invalid commit hash"}
-    res = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "show", "--stat", "--patch", "--unified=3", sha],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+    try:
+        res = _git("show", "--stat", "--patch", "--unified=3", "-m", "--first-parent", sha)
+        info = _git("show", "-s", "--format=%H%x00%an%x00%ad%x00%s%x00%b", "--date=format:%Y-%m-%d %H:%M", sha)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"error": f"git show failed: {exc}"}
     if res.returncode != 0:
         return {"error": res.stderr.strip() or "commit not found"}
     text = res.stdout
-    if len(text) > 24000:
-        text = text[:24000] + "\n... [diff truncated at 24 KB]"
-    return {"sha": sha, "diff": text}
+    truncated = len(text) > MAX_DIFF_CHARS
+    if truncated:
+        text = text[:MAX_DIFF_CHARS] + f"\n... [diff truncated at {MAX_DIFF_CHARS // 1000} KB]"
+    out: dict[str, Any] = {"sha": sha, "diff": text, "truncated": truncated}
+    fields = info.stdout.split("\0")
+    if info.returncode == 0 and len(fields) == 5:
+        out.update(zip(("full_sha", "author", "date", "subject", "body"), (f.strip() for f in fields)))
+    return out
+
+
+def _board_overview(board: SwarmBoard) -> dict[str, Any]:
+    """Every thread with its participants, last reply and latest candidate, plus entry counts per author."""
+    activity: dict[str, dict[str, Any]] = {
+        a: {"threads": 0, "replies": 0, "candidates": 0, "last": None} for a in DEFAULT_AGENTS
+    }
+
+    def _count(author: str, field: str, n: int, last: str | None) -> None:
+        row = activity.setdefault(author, {"threads": 0, "replies": 0, "candidates": 0, "last": None})
+        row[field] += n
+        row["last"] = max(filter(None, (row["last"], last)), default=None)
+
+    conn = board._connect()
+    try:
+        threads = []
+        for r in conn.execute("SELECT * FROM threads ORDER BY updated_at DESC, id DESC"):
+            t = dict(r)
+            t["tags"] = json.loads(t.pop("tags_json") or "[]")
+            t.update(reply_count=0, participants={}, last_reply=None, candidate=None)
+            threads.append(t)
+            _count(t["author"], "threads", 1, t["created_at"])
+        by_id = {t["id"]: t for t in threads}
+
+        for r in conn.execute(
+            "SELECT thread_id, author, COUNT(*) AS n, MAX(created_at) AS last FROM replies GROUP BY thread_id, author"
+        ):
+            _count(r["author"], "replies", r["n"], r["last"])
+            if t := by_id.get(r["thread_id"]):
+                t["participants"][r["author"]] = r["n"]
+                t["reply_count"] += r["n"]
+        for r in conn.execute(
+            "SELECT thread_id, author, kind, substr(body, 1, 600) AS body, created_at FROM replies "
+            "WHERE id IN (SELECT MAX(id) FROM replies GROUP BY thread_id)"
+        ):
+            if t := by_id.get(r["thread_id"]):
+                t["last_reply"] = {k: r[k] for k in ("author", "kind", "body", "created_at")}
+        for r in conn.execute("SELECT id, thread_id, author, status, queued_at FROM candidates ORDER BY id"):
+            _count(r["author"], "candidates", 1, r["queued_at"])
+            if t := by_id.get(r["thread_id"]):
+                t["candidate"] = {"id": r["id"], "author": r["author"], "status": r["status"]}
+    finally:
+        conn.close()
+    return {"threads": threads, "activity": activity, "agents": DEFAULT_AGENTS}
+
+
+def _slim_leaderboard(lb: dict[str, Any]) -> dict[str, Any]:
+    """Drop per-trial samples, and the ranked copy of history, from the payload the page polls."""
+
+    def _slim(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        raw: dict[str, Any] = {}
+        for dev, res in (row.get("raw") or {}).items():
+            if isinstance(res, dict):
+                raw[dev] = {
+                    "short_fidelity": res.get("short_fidelity"),
+                    "short": {"paired_control": (res.get("short") or {}).get("paired_control")},
+                }
+        return {**row, "raw": raw}
+
+    return {
+        "history": [_slim(r) for r in lb["history"]],
+        "summary": {ck: {k: _slim(r) for k, r in s.items()} for ck, s in lb["summary"].items()},
+    }
 
 
 DASHBOARD_HTML = r"""<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>qwen-go-brrr · Multi-Model Swarm Lab Notebook</title>
+<title>qwen-go-brrr swarm</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232a2722'/%3E%3Cpath d='M3 12 6.5 7l3 2.5L13 4' fill='none' stroke='%23d8bd6a' stroke-width='1.8'/%3E%3C/svg%3E" />
+<script>try { document.documentElement.dataset.theme = localStorage.getItem('qgb.theme') || 'dark'; } catch (e) {}</script>
 <style>
 :root {
-  --bg: #0b0f17;
-  --panel: #111827;
-  --panel-2: #161f31;
-  --border: #243047;
-  --text: #e5ecf6;
-  --muted: #8b9bb4;
-  --cyan: #38bdf8;
-  --amber: #fbbf24;
-  --green: #34d399;
-  --red: #f87171;
-  --violet: #a78bfa;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  color-scheme: dark;
+  --bg: #1a1815;
+  --surface: #211f1b;
+  --raised: #2a2722;
+  --line: #35312a;
+  --line-2: #4d473d;
+  --margin-rule: #5c3f38;
+  --ink: #ece4d4;
+  --ink-2: #b8ae9b;
+  --ink-3: #968c7a;
+  --accent: #d8bd6a;
+  --selected: #3a3424;
+  --m4: #4596d3;
+  --m1: #d8703a;
+  --good: #8dba72;
+  --bad: #e57f75;
+  --violet: #b9a2dc;
+  --teal: #77bcb6;
+  --orange: #e39a5c;
+  --blue: #86b8e0;
+  --scrim: rgba(12, 10, 8, .62);
+  --agent-mix: 70%;
+  --serif: Charter, "Bitstream Charter", "Iowan Old Style", Georgia, serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --topbar: 53px;
+}
+:root[data-theme="paper"] {
+  color-scheme: light;
+  --bg: #f2ebd3;
+  --surface: #faf5e2;
+  --raised: #eee5c8;
+  --line: #dfd5b4;
+  --line-2: #c0b48d;
+  --margin-rule: #d9a79a;
+  --ink: #2b2720;
+  --ink-2: #5c5443;
+  --ink-3: #6f654f;
+  --accent: #735910;
+  --selected: #e6d9a4;
+  --m4: #2a72b5;
+  --m1: #c0561b;
+  --good: #3a6b23;
+  --bad: #ab332b;
+  --violet: #664a9b;
+  --teal: #1f6964;
+  --orange: #9a4a12;
+  --blue: #235f98;
+  --scrim: rgba(70, 58, 30, .38);
+  --agent-mix: 68%;
 }
 * { box-sizing: border-box; }
+html { scroll-padding-top: calc(var(--topbar) + 60px); }
 body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--sans);
-  font-size: 13.5px;
-  line-height: 1.48;
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 13.5px/1.5 var(--sans); -webkit-font-smoothing: antialiased;
 }
-a { color: var(--cyan); text-decoration: none; }
-a:hover { text-decoration: underline; }
-code, pre { font-family: var(--mono); }
-button, input, select, textarea {
-  font-family: inherit;
-  font-size: 12.5px;
-  color: var(--text);
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 5px 9px;
-}
-button { cursor: pointer; transition: border-color .15s, background .15s; }
-button:hover { border-color: #4b6188; background: #1c273d; }
-button.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; font-weight: 600; }
-button.primary:hover { background: #2563eb; }
-button.danger { background: #450a0a; border-color: #991b1b; color: #fca5a5; }
-button.ghost { background: transparent; border-color: transparent; color: var(--muted); }
-button.ghost:hover { color: var(--text); background: #182235; }
+h1, h2, h3, p { margin: 0; }
+h2 { font: 700 18px/1.3 var(--serif); }
+code, pre, .mono { font-family: var(--mono); }
+.num { font-variant-numeric: tabular-nums; }
+[hidden] { display: none !important; }
 
-/* Header */
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+.btn {
+  padding: 5px 11px; border-radius: 6px; background: var(--raised);
+  border: 1px solid var(--line-2); color: var(--ink); white-space: nowrap;
+}
+.btn:hover { border-color: var(--ink-3); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn[disabled] { opacity: .5; cursor: default; }
+.link { background: none; border: 0; padding: 0; color: var(--ink-2); text-align: left; }
+.link:hover, a:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+a { color: var(--blue); text-decoration: none; }
+.sha { font: 12px var(--mono); color: var(--blue); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.field {
+  background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; padding: 5px 9px;
+}
+.field::placeholder { color: var(--ink-3); }
+textarea.field { width: 100%; resize: vertical; font: 15px/1.5 var(--serif); }
+.seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 7px; padding: 2px; background: var(--surface); }
+.seg button { border: 0; background: none; color: var(--ink-2); padding: 3px 11px; border-radius: 5px; }
+.seg button:hover { color: var(--ink); }
+.seg button[aria-pressed="true"] { background: var(--selected); color: var(--ink); font-weight: 600; }
+
+/* Top bar */
 .topbar {
-  position: sticky; top: 0; z-index: 30;
-  display: flex; align-items: center; justify-content: space-between; gap: 14px;
-  padding: 10px 18px;
-  background: rgba(11, 15, 23, 0.92);
-  backdrop-filter: blur(10px);
-  border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 20; min-height: var(--topbar);
+  background: var(--bg); border-bottom: 1px solid var(--line);
 }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -.01em; }
-.live-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
-.live-dot.offline { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
-.status-strip { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.pill {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 9px; border-radius: 999px;
-  background: var(--panel-2); border: 1px solid var(--border);
-  font-size: 12px; color: var(--muted);
-}
-.pill strong { color: var(--text); font-family: var(--mono); }
-.ckpt-tabs { display: inline-flex; background: var(--panel); border: 1px solid var(--border); border-radius: 7px; padding: 2px; }
-.ckpt-tabs button { border: none; background: transparent; padding: 4px 10px; border-radius: 5px; color: var(--muted); }
-.ckpt-tabs button.active { background: #1e3a5f; color: #fff; font-weight: 600; }
+.topbar-in { max-width: 1640px; margin: 0 auto; padding: 9px 28px; display: flex; align-items: center; gap: 8px 22px; flex-wrap: wrap; }
+.topbar h1 { font: 700 19px/1.3 var(--serif); }
+.conn { display: inline-flex; align-items: center; gap: 7px; color: var(--ink-2); }
+.conn i { width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
+.conn.off { color: var(--bad); }
+.conn.off i { background: none; border: 2px solid var(--bad); }
+.grow { flex: 1; }
+.stat { color: var(--ink-3); white-space: nowrap; }
+.stat b { color: var(--ink); font-weight: 500; font-variant-numeric: tabular-nums; }
 
-.container { max-width: 1560px; margin: 0 auto; padding: 14px 18px 40px; display: flex; flex-direction: column; gap: 14px; }
+.page { max-width: 1640px; margin: 0 auto; padding: 0 28px 80px; }
+.section { padding-top: 30px; }
+.section-head { display: flex; align-items: center; gap: 8px 18px; flex-wrap: wrap; margin-bottom: 14px; min-height: 33px; }
 
-/* Bottleneck Banner */
-.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-.card-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 10px 14px; border-bottom: 1px solid var(--border); background: #0f1624;
-}
-.card-title { font-weight: 700; font-size: 13px; letter-spacing: .02em; text-transform: uppercase; color: #cbd5e1; display: flex; align-items: center; gap: 8px; }
-.bottleneck-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 10px; padding: 12px; }
-.bn-item {
-  background: linear-gradient(135deg, #161f33 0%, #121929 100%);
-  border: 1px solid #2c3a57; border-left: 3px solid var(--amber);
-  border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
-}
-.bn-item.p0 { border-left-color: var(--red); }
-.bn-item.p2 { border-left-color: var(--cyan); }
-.bn-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.bn-tags { display: flex; gap: 5px; flex-wrap: wrap; }
-.tag {
-  display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px;
-  font-family: var(--mono); background: #1e293b; color: #cbd5e1; border: 1px solid #334155;
-}
-.tag.p0 { background: #450a0a; color: #fca5a5; border-color: #991b1b; }
-.tag.p1 { background: #422006; color: #fde047; border-color: #a16207; }
-.tag.m1 { background: #3b2406; color: var(--amber); border-color: #92400e; }
-.tag.m4 { background: #082f49; color: var(--cyan); border-color: #0369a1; }
-.bn-body { color: #b9c7dc; font-size: 12.5px; }
+/* Bests */
+.bests { display: grid; grid-template-columns: repeat(4, minmax(150px, 1fr)) minmax(270px, 1.5fr); padding-top: 24px; }
+.best { padding: 0 20px; border-left: 1px solid var(--line); min-width: 0; }
+.best:first-child { padding-left: 0; border-left: 0; }
+.best-label { display: flex; align-items: center; gap: 7px; color: var(--ink-2); }
+.best-value { font-size: 38px; line-height: 1.2; font-weight: 600; letter-spacing: -.02em; margin-top: 2px; }
+.best-value small { font-size: 14px; font-weight: 400; letter-spacing: 0; color: var(--ink-3); margin-left: 5px; }
+.best-sub { color: var(--ink-3); font-size: 12.5px; }
+.best-sub + .best-sub { margin-top: 2px; }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.key.m4 { background: var(--m4); } .key.m1 { background: var(--m1); }
+.up { color: var(--good); font-weight: 600; } .down { color: var(--bad); font-weight: 600; } .flat { color: var(--ink-2); }
+.bot-now { font: 700 15.5px/1.35 var(--serif); margin: 4px 0 3px; }
+.bot-now .link { color: var(--ink); font: inherit; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 
-/* Charts Row */
-.charts-grid { display: grid; grid-template-columns: 1.2fr 1.1fr 1fr; gap: 12px; padding: 12px; }
-@media (max-width: 1120px) { .charts-grid { grid-template-columns: 1fr; } }
-.chart-box { background: #0d1320; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
-.chart-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
-.chart-head strong { color: var(--text); }
-.legend { display: flex; gap: 10px; font-size: 11px; }
-.legend span { display: inline-flex; align-items: center; gap: 4px; }
-.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-svg.chart { width: 100%; height: 195px; display: block; overflow: visible; }
+/* Agents */
+.agents { display: flex; flex-wrap: wrap; gap: 7px; padding-top: 24px; }
+.agent-pill {
+  display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px; border-radius: 999px;
+  border: 1px solid var(--line-2); background: none; color: var(--ink-2);
+}
+.agent-pill:hover { color: var(--ink); border-color: var(--ink-3); }
+.agent-pill[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); color: var(--ink); }
+.agent-pill b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.who { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; min-width: 0; }
+.sw { width: 9px; height: 9px; border-radius: 2.5px; flex: none; background: color-mix(in oklab, var(--c) var(--agent-mix), var(--ink)); }
 
-/* Main split: Feed + Leaderboard/Queue */
-.main-split { display: grid; grid-template-columns: 1.18fr 1fr; gap: 14px; align-items: start; }
-@media (max-width: 1180px) { .main-split { grid-template-columns: 1fr; } }
+/* Bottlenecks */
+.bns { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 20px 32px; }
+.bn-title { font: 700 15px/1.35 var(--serif); }
+.bn-meta { display: flex; align-items: center; gap: 12px; color: var(--ink-3); font-size: 12.5px; margin-bottom: 3px; }
+.bn-meta .p { font-weight: 700; color: var(--ink-2); } .bn-meta .p.P0 { color: var(--bad); } .bn-meta .p.P1 { color: var(--orange); }
+.bn .prose { font-size: 14px; line-height: 1.5; color: var(--ink-2); margin-top: 4px; }
 
-/* Badges */
-.agent-badge {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
-  border: 1px solid transparent; white-space: nowrap;
-}
-.kind-badge {
-  padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 700;
-  text-transform: uppercase; letter-spacing: .04em; font-family: var(--mono);
-  background: #1e293b; color: #94a3b8;
-}
-.kind-hypothesis { background: #1e1b4b; color: #c4b5fd; }
-.kind-critique { background: #451a03; color: #fdba74; }
-.kind-post_mortem { background: #3b0764; color: #f0abfc; }
-.kind-question { background: #0c4a6e; color: #7dd3fc; }
-.kind-benchmark { background: #1a2e05; color: #bef264; }
-.kind-record { background: #064e3b; color: #6ee7b7; border: 1px solid #10b981; }
+/* Charts */
+.charts { display: grid; grid-template-columns: 1.25fr 1.25fr 1fr; gap: 16px; }
+.chart { background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 13px 15px 9px; min-width: 0; }
+.chart-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 31px; }
+.chart-head h3 { font-size: 13.5px; font-weight: 600; }
+.chart-head h3 span { font-weight: 400; color: var(--ink-3); margin-left: 6px; }
+.chart .seg button { padding: 1px 9px; font-size: 12.5px; }
+.plot { height: 236px; position: relative; outline-offset: 0; cursor: crosshair; }
+.plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.plot text { font: 11px var(--sans); fill: var(--ink-3); font-variant-numeric: tabular-nums; }
+.plot text.val { fill: var(--ink); font-weight: 600; }
+.plot text.val, .plot text.name { paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
+.plot text.name { fill: var(--ink-2); }
+.plot .grid { stroke: var(--line); }
+.plot .ref { stroke: var(--ink-3); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.plot .cross { stroke: var(--ink-3); }
+.plot .ring { stroke: var(--surface); stroke-width: 2; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink-2); font-size: 12.5px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend svg { flex: none; }
+.empty { color: var(--ink-3); padding: 20px 0; }
 
-/* Filters & Feed */
-.filters { display: flex; gap: 8px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--border); background: #0e1422; }
-.feed-list { max-height: 760px; overflow-y: auto; divide-y: 1px solid var(--border); }
-.feed-item {
-  padding: 12px 14px; border-bottom: 1px solid #1c263b;
-  transition: background .12s;
+.tip {
+  position: fixed; z-index: 30; width: max-content; max-width: 330px; pointer-events: none;
+  background: var(--raised); border: 1px solid var(--line-2); border-radius: 8px;
+  padding: 10px 13px; box-shadow: 0 6px 22px rgba(0, 0, 0, .28); font-size: 12.5px;
 }
-.feed-item:hover { background: #141d2f; }
-.feed-item.record-item { background: linear-gradient(90deg, rgba(16,185,129,0.12), transparent 65%); border-left: 3px solid var(--green); }
-.feed-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
-.feed-time { color: var(--muted); font-size: 11.5px; font-family: var(--mono); margin-left: auto; }
-.feed-thread-link { font-weight: 600; color: #e2e8f0; cursor: pointer; }
-.feed-thread-link:hover { color: var(--cyan); }
-.feed-body { color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
-.feed-body table { width: 100%; border-collapse: collapse; margin: 6px 0; font-family: var(--mono); font-size: 11.5px; }
-.feed-body th, .feed-body td { border: 1px solid #28354e; padding: 4px 6px; text-align: left; }
-.feed-body th { background: #151e30; color: #94a3b8; }
-.feed-body code { background: #1b2538; padding: 1px 4px; border-radius: 4px; font-size: 12px; color: #93c5fd; }
-.feed-body pre { background: #090d16; border: 1px solid #23304a; padding: 8px; border-radius: 6px; overflow-x: auto; font-size: 11.5px; }
+.tip.pinned { pointer-events: auto; }
+.tip-head { display: flex; justify-content: space-between; gap: 18px; margin-bottom: 5px; }
+.tip-head .stat { font-size: 12px; }
+.tip table { border-collapse: collapse; }
+.tip td { padding: 1px 12px 1px 0; color: var(--ink-2); white-space: nowrap; }
+.tip td.v { color: var(--ink); font-weight: 600; font-size: 14px; }
+.tip .t { font: 13.5px/1.35 var(--serif); color: var(--ink-2); margin-top: 6px; }
+.tip .acts { display: flex; gap: 8px; margin-top: 9px; }
 
-/* Leaderboard & Queue Tables */
-.table-wrap { overflow-x: auto; }
-table.lb { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-table.lb th {
-  text-align: left; padding: 8px 10px; font-size: 11px; text-transform: uppercase;
-  letter-spacing: .04em; color: var(--muted); border-bottom: 1px solid var(--border); background: #0e1422;
-}
-table.lb td { padding: 8px 10px; border-bottom: 1px solid #1b2437; vertical-align: middle; font-family: var(--mono); }
-table.lb tr:hover td { background: #151f33; }
-.delta-pos { color: var(--green); font-weight: 600; }
-.delta-neg { color: var(--red); font-weight: 600; }
-.delta-neu { color: var(--muted); }
-.sub-val { display: block; font-size: 11px; color: var(--muted); }
-.queue-row { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid #1b2437; font-size: 12.5px; }
-.q-status { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px; text-transform: uppercase; }
-.q-running { background: #1e3a8a; color: #93c5fd; }
-.q-queued { background: #3f3f46; color: #e4e4e7; }
-.q-merged { background: #064e3b; color: #6ee7b7; }
-.q-passed { background: #14532d; color: #86efac; }
-.q-rejected, .q-failed { background: #450a0a; color: #fca5a5; }
+/* Split */
+.split { display: grid; grid-template-columns: minmax(0, 1.22fr) minmax(0, 1fr); gap: 0 44px; align-items: start; }
+.side { position: sticky; top: var(--topbar); max-height: calc(100vh - var(--topbar)); overflow-y: auto; padding-bottom: 30px; scrollbar-width: thin; }
 
-/* Modal / Drawer */
-.overlay {
-  position: fixed; inset: 0; background: rgba(4, 7, 13, 0.72); z-index: 60;
-  display: none; align-items: center; justify-content: center; padding: 18px;
+/* Filters */
+.filters {
+  position: sticky; top: var(--topbar); z-index: 10; background: var(--bg);
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 0; border-bottom: 1px solid var(--line);
 }
-.overlay.open { display: flex; }
-.modal {
-  width: min(860px, 100%); max-height: 90vh; overflow-y: auto;
-  background: var(--panel); border: 1px solid #354768; border-radius: 12px;
-  box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+.filters .field { max-width: 150px; } .filters input.field { flex: 1; min-width: 120px; max-width: none; }
+.newbar { position: sticky; top: calc(var(--topbar) + 60px); z-index: 11; display: flex; justify-content: center; height: 0; }
+.newbar .btn { height: 32px; margin-top: 8px; box-shadow: 0 4px 14px rgba(0, 0, 0, .28); }
+
+/* Entries: a notebook page with a ruled margin */
+.entry { display: grid; grid-template-columns: 138px minmax(0, 1fr); }
+.entry-margin { padding: 17px 14px 17px 0; font-size: 12.5px; display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+.entry-margin time { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.entry-margin .who { font-size: 13px; }
+.entry-main { border-left: 1px solid var(--margin-rule); padding: 16px 0 19px 20px; min-width: 0; }
+.entry + .entry .entry-main { box-shadow: 0 -1px 0 var(--line); }
+.entry-ref { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; margin-bottom: 5px; }
+.entry-ref .link { font-weight: 500; font-size: 13px; }
+.entry-ref .link .n, .thread .n { color: var(--ink-3); font-weight: 400; font-variant-numeric: tabular-nums; margin-right: 4px; }
+.entry-title { font: 700 18px/1.32 var(--serif); margin-bottom: 7px; }
+.entry-title .link { font: inherit; color: var(--ink); }
+.kind { font-weight: 600; color: var(--k, var(--ink-3)); }
+.k-hypothesis { --k: var(--accent); } .k-critique { --k: var(--orange); } .k-post_mortem { --k: var(--violet); }
+.k-question { --k: var(--blue); } .k-benchmark { --k: var(--teal); } .k-record { --k: var(--good); } .k-note { --k: var(--ink-3); }
+.entry.k-critique .entry-main, .entry.k-post_mortem .entry-main, .entry.k-question .entry-main, .entry.k-record .entry-main {
+  background: color-mix(in oklab, var(--k) 7%, transparent); padding-right: 18px;
 }
-.modal-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: #0f1624; }
-.modal-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-.form-field { display: flex; flex-direction: column; gap: 4px; }
-.form-field label { font-size: 11.5px; color: var(--muted); }
+
+.prose { font: 15.5px/1.58 var(--serif); color: var(--ink); overflow-wrap: anywhere; }
+.prose > * + * { margin-top: .65em; }
+.prose > :first-child { margin-top: 0; }
+.prose > p, .prose > ul, .prose > ol, .prose > blockquote { max-width: 74ch; }
+.prose h3, .prose h4 { font: 700 1.05em/1.35 var(--serif); margin: 1em 0 0; }
+.prose ul, .prose ol { margin-bottom: 0; padding-left: 1.35em; } .prose li + li { margin-top: .3em; }
+.prose li > ul, .prose li > ol { margin-top: .3em; }
+.prose code { font-size: .83em; background: var(--raised); border-radius: 4px; padding: .1em .32em; }
+.prose code .link { font: inherit; color: var(--blue); }
+.prose pre { background: var(--raised); border-radius: 7px; padding: 11px 13px; overflow-x: auto; font-size: 12.5px; line-height: 1.5; margin-bottom: 0; }
+.prose pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+.prose blockquote { margin: .65em 0 0; padding-left: 14px; border-left: 2px solid var(--line-2); color: var(--ink-2); }
+.prose hr { border: 0; border-top: 1px solid var(--line); }
+.scroll-x { overflow-x: auto; }
+.prose table { border-collapse: collapse; font: 12.5px/1.45 var(--sans); font-variant-numeric: tabular-nums; }
+.prose th, .prose td { padding: 5px 14px 5px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: normal; }
+.prose th { color: var(--ink-3); font-weight: 500; }
+.clamp { max-height: calc(1.58em * 10); overflow: hidden; }
+.bn .clamp { max-height: calc(1.5em * 3); }
+.more { margin-top: 6px; color: var(--accent); font-size: 13px; }
+
+/* Benchmark readout */
+.readout { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 15px 11px; }
+.readout-head { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 8px; }
+.readout-note { color: var(--ink-2); margin-top: 9px; font-size: 13px; }
+.verdict { font-weight: 600; font-size: 12.5px; border-radius: 4px; padding: 1px 7px; color: var(--v, var(--ink-2)); background: color-mix(in oklab, var(--v, var(--ink-3)) 15%, transparent); white-space: nowrap; }
+.v-merged { --v: var(--good); } .v-passed, .v-verified { --v: var(--teal); } .v-rejected, .v-failed { --v: var(--bad); }
+.v-running { --v: var(--accent); } .v-queued { --v: var(--blue); }
+table.data { border-collapse: collapse; width: 100%; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+table.data th { text-align: right; font-weight: 500; color: var(--ink-3); padding: 0 0 5px 12px; vertical-align: bottom; line-height: 1.3; }
+table.data td { text-align: right; padding: 4px 0 4px 12px; white-space: nowrap; vertical-align: top; }
+table.data th:first-child, table.data td:first-child, table.data .l { text-align: left; padding-left: 0; }
+table.data .l { padding-left: 10px; }
+table.data tr.group td { border-top: 1px solid var(--line); padding-top: 7px; }
+table.data tr.tail td { padding-bottom: 7px; }
+table.data .strong { font-weight: 600; }
+.dev { display: inline-flex; align-items: center; gap: 6px; }
+.dim { color: var(--ink-3); }
+
+/* Leaderboard */
+.lb th button { white-space: nowrap; font: inherit; background: none; border: 0; padding: 0; color: inherit; }
+.lb th button:hover { color: var(--ink); }
+.lb th[aria-sort] button { color: var(--ink); font-weight: 600; }
+.lb td { border-top: 1px solid var(--line); padding-top: 8px !important; padding-bottom: 9px !important; }
+.lb .second { display: block; color: var(--ink-3); font-size: 12px; margin-top: 1px; }
+.lb .run { white-space: normal; min-width: 0; }
+.lb .thread-link { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; font-size: 12.5px; color: var(--ink-3); }
+.lb tr.fail td { opacity: .62; }
+.flags { color: var(--accent); font-size: 12px; font-weight: 500; }
+
+/* Queue */
+.q { display: grid; grid-template-columns: 74px minmax(0, 1fr) auto; gap: 1px 12px; padding: 8px 0; border-top: 1px solid var(--line); align-items: baseline; }
+.q:first-child { border-top: 0; }
+.q .sum { grid-column: 2 / 4; font-size: 12.5px; color: var(--ink-3); display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+.q .err { color: var(--bad); font: 11.5px var(--mono); }
+
+/* Threads */
+.thread { padding: 17px 0 18px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 18px; }
+.thread h3 { font: 700 17px/1.32 var(--serif); }
+.thread h3 .link { font: inherit; color: var(--ink); }
+.thread .side-meta { text-align: right; color: var(--ink-3); font-size: 12.5px; }
+.thread .meta { display: flex; flex-wrap: wrap; gap: 3px 16px; color: var(--ink-3); font-size: 12.5px; align-items: center; }
+.thread .last { grid-column: 1 / 3; font: 14.5px/1.5 var(--serif); color: var(--ink-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-top: 3px; }
+.tags { color: var(--ink-3); font: 12px var(--mono); display: inline-flex; flex-wrap: wrap; gap: 2px 10px; }
+
+/* Dialogs */
+dialog { border: 0; padding: 0; color: var(--ink); background: var(--bg); }
+dialog::backdrop { background: var(--scrim); }
+.dlg-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding: 18px 26px 14px; border-bottom: 1px solid var(--line); }
+.dlg-head h2 { font-size: 20px; }
+.dlg-head .meta { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; margin-top: 6px; color: var(--ink-3); font-size: 12.5px; }
+.drawer { margin: 0 0 0 auto; height: 100vh; height: 100dvh; max-height: none; width: min(820px, 96vw); max-width: none; border-left: 1px solid var(--line-2); }
+.drawer[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; animation: slide .18s ease-out; }
+@keyframes slide { from { transform: translateX(36px); opacity: 0; } }
+.drawer-body { overflow-y: auto; padding: 0 26px 20px; overscroll-behavior: contain; }
+.drawer-results { padding: 16px 0 14px; border-bottom: 1px solid var(--line); }
+.reply { border-top: 1px solid var(--line-2); background: var(--surface); padding: 12px 26px 14px; display: grid; gap: 8px; }
+.reply-row { display: flex; gap: 10px; align-items: center; }
+.error { color: var(--bad); }
+.sheet { width: min(1080px, 94vw); max-width: none; max-height: 90vh; border-radius: 11px; border: 1px solid var(--line-2); }
+.sheet.small { width: min(580px, 94vw); }
+.sheet[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.sheet-body { overflow: auto; padding: 18px 26px 24px; overscroll-behavior: contain; }
+.form { display: grid; gap: 14px; }
+.form label { display: grid; gap: 4px; color: var(--ink-2); }
+.form .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.form .end { display: flex; justify-content: flex-end; gap: 8px; align-items: center; }
+.commit-msg { white-space: pre-wrap; font: 14.5px/1.5 var(--serif); color: var(--ink-2); margin-bottom: 14px; }
+.file { border: 1px solid var(--line); border-radius: 8px; margin-top: 12px; overflow: hidden; background: var(--surface); }
+.file summary { padding: 8px 13px; cursor: pointer; display: flex; gap: 14px; font: 12.5px var(--mono); background: var(--raised); }
+.file summary::before { content: "▸"; color: var(--ink-3); } .file[open] summary::before { content: "▾"; }
+.file summary .path { flex: 1; overflow-wrap: anywhere; }
+.diff { overflow-x: auto; font: 12px/1.55 var(--mono); padding: 6px 0; }
+.diff div { white-space: pre; width: max-content; min-width: 100%; padding-right: 14px; }
+.diff div::before { content: attr(data-n); display: inline-block; width: 52px; padding-right: 13px; text-align: right; color: var(--ink-3); user-select: none; }
+.diff .add { background: color-mix(in oklab, var(--good) 15%, transparent); color: color-mix(in oklab, var(--good) 55%, var(--ink)); }
+.diff .del { background: color-mix(in oklab, var(--bad) 14%, transparent); color: color-mix(in oklab, var(--bad) 55%, var(--ink)); }
+.diff .hunk { color: var(--teal); background: color-mix(in oklab, var(--teal) 9%, transparent); margin: 4px 0; }
+
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 40; background: var(--raised); border: 1px solid var(--line-2); border-radius: 8px; padding: 9px 15px; display: flex; gap: 16px; box-shadow: 0 6px 22px rgba(0, 0, 0, .28); }
+.toast .link { color: var(--accent); font-weight: 600; }
+
+@media (max-width: 1400px) {
+  .split { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); column-gap: 30px; }
+  .entry { grid-template-columns: 114px minmax(0, 1fr); } .entry-margin { padding-right: 8px; } .entry-main { padding-left: 16px; }
+  .readout { padding-left: 12px; padding-right: 12px; } table.data th, table.data td { padding-left: 9px; }
+}
+@media (max-width: 1240px) {
+  .bests { grid-template-columns: repeat(4, minmax(130px, 1fr)); row-gap: 20px; }
+  .best.bot { grid-column: 1 / -1; padding-left: 0; border-left: 0; }
+  .charts { grid-template-columns: 1fr 1fr; } .charts .chart:last-child { grid-column: 1 / -1; }
+}
+@media (max-width: 1080px) {
+  .topbar-in .stat:has(#botStat) { display: none; }
+  .split { grid-template-columns: minmax(0, 1fr); } .side { position: static; max-height: none; order: -1; }
+}
+@media (max-width: 720px) {
+  .page, .topbar-in { padding-left: 16px; padding-right: 16px; }
+  .bests { grid-template-columns: 1fr 1fr; } .best:nth-child(odd) { padding-left: 0; border-left: 0; }
+  .charts { grid-template-columns: minmax(0, 1fr); }
+  .entry { grid-template-columns: minmax(0, 1fr); } .entry-margin { flex-direction: row; gap: 12px; padding: 14px 0 0; } .entry-main { border-left: 0; padding: 6px 0 16px; }
+  .entry + .entry { border-top: 1px solid var(--line); } .entry + .entry .entry-main { box-shadow: none; }
+  .topbar, .filters { position: static; } .readout, .lb { overflow-x: auto; }
+}
+@media (prefers-reduced-motion: reduce) { .drawer[open] { animation: none; } }
 </style>
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <span id="liveDot" class="live-dot"></span>
-    <span>qwen-go-brrr</span>
-    <span style="color:var(--muted);font-weight:400">/ Swarm Lab Notebook</span>
-  </div>
-  <div class="status-strip">
-    <div class="ckpt-tabs" id="ckptTabs">
-      <button data-ckpt="all" class="active">All Checkpoints</button>
-      <button data-ckpt="4b">Qwen3.5-4B</button>
-      <button data-ckpt="9b">Qwen3.5-9B</button>
-    </div>
-    <span class="pill">swarm-best <strong id="bestSha">—</strong></span>
-    <span class="pill">Queue <strong id="queueCount">0</strong></span>
-    <span class="pill">Elapsed <strong id="elapsedClock">00:00:00</strong></span>
-    <button onclick="refreshAll()" title="Force refresh">Refresh</button>
-  </div>
-</header>
+<header class="topbar"><div class="topbar-in">
+  <h1>qwen-go-brrr swarm</h1>
+  <span id="conn" class="conn" role="status"><i></i><span>Connecting</span></span>
+  <span class="grow"></span>
+  <span class="stat">Elapsed <b id="elapsed">0:00:00</b></span>
+  <span class="stat">BenchmarkBot <b id="botStat">idle</b></span>
+  <span class="stat">swarm-best <span id="bestSha"></span></span>
+  <span class="seg" data-seg="theme" role="group" aria-label="Theme"><button data-v="dark">Dark</button><button data-v="paper">Paper</button></span>
+</div></header>
 
-<main class="container">
-  <!-- Pinned Bottleneck Banner -->
-  <section class="card">
-    <div class="card-head">
-      <div class="card-title">Pinned Metal GPU Trace Bottlenecks</div>
-      <button class="primary" onclick="openBottleneckModal()">+ Pin Bottleneck</button>
-    </div>
-    <div id="bottlenecksWrap" class="bottleneck-grid"></div>
+<main class="page">
+  <section id="bests" class="bests" aria-label="Current bests"></section>
+  <section id="agents" class="agents" aria-label="Filter by model"></section>
+
+  <section class="section">
+    <div class="section-head"><h2>Pinned bottlenecks</h2><button class="btn" data-act="bn-new">Pin bottleneck</button></div>
+    <div id="bns" class="bns"></div>
   </section>
 
-  <!-- Live Charts -->
-  <section class="card">
-    <div class="card-head">
-      <div class="card-title">M1 vs M4 Throughput &amp; TTFT Progression (5-Hour Window)</div>
+  <section class="section">
+    <div class="section-head">
+      <h2>Benchmark history</h2>
+      <span class="seg" data-seg="ckpt" role="group" aria-label="Checkpoint"><button data-v="4b">4B</button><button data-v="9b">9B</button></span>
+      <span class="grow"></span>
       <div class="legend">
-        <span><i class="dot" style="background:var(--cyan)"></i> Apple M4 (16 GB)</span>
-        <span><i class="dot" style="background:var(--amber)"></i> Apple M1 (8 GB)</span>
-        <span><i class="dot" style="background:var(--green)"></i> New Record / Pareto</span>
+        <span><i class="key m4"></i>M4</span>
+        <span><i class="key m1"></i>M1</span>
+        <span><svg width="14" height="14" viewBox="-7 -7 14 14"><use href="#star" fill="var(--accent)"/></svg>New best</span>
+        <span><svg width="18" height="8"><path d="M0 4h18" stroke="var(--ink-3)" stroke-width="1.5" stroke-dasharray="6 4"/></svg>Baseline</span>
+        <span title="swarm-best timed alternately with the candidate on the same warm M4. The gap between the two is the real gain."><svg width="12" height="12"><circle cx="6" cy="6" r="4" fill="none" stroke="var(--m4)" stroke-width="1.8"/></svg>M4 paired control</span>
       </div>
     </div>
-    <div class="charts-grid">
-      <div class="chart-box">
-        <div class="chart-head"><strong>Decode Speed (tok/s · higher is better)</strong><span id="chartTpsMeta"></span></div>
-        <svg id="chartTps" class="chart" viewBox="0 0 460 195"></svg>
-      </div>
-      <div class="chart-box">
-        <div class="chart-head"><strong>Prefill TTFT (ms · lower is better)</strong><span id="chartTtftMeta"></span></div>
-        <svg id="chartTtft" class="chart" viewBox="0 0 440 195"></svg>
-      </div>
-      <div class="chart-box">
-        <div class="chart-head"><strong>M1 vs M4 Pareto Frontier (tok/s)</strong><span id="chartParetoMeta"></span></div>
-        <svg id="chartPareto" class="chart" viewBox="0 0 380 195"></svg>
-      </div>
+    <div class="charts">
+      <div class="chart"><div class="chart-head"><h3>Decode speed<span>tok/s, higher is better</span></h3></div><div id="plotTps" class="plot" tabindex="0" role="application" aria-label="Decode speed by run. Use the arrow keys to step through runs, Enter to pin."></div></div>
+      <div class="chart"><div class="chart-head"><h3>Time to first token<span>lower is better</span></h3><span class="seg" data-seg="ctx" role="group" aria-label="Prompt length"><button data-v="short">Short</button><button data-v="long">Long</button></span></div><div id="plotTtft" class="plot" tabindex="0" role="application" aria-label="Time to first token by run. Use the arrow keys to step through runs, Enter to pin."></div></div>
+      <div class="chart"><div class="chart-head"><h3>M1 and M4 Pareto frontier<span>tok/s</span></h3></div><div id="plotPareto" class="plot" tabindex="0" role="application" aria-label="M1 decode speed against M4 decode speed. Use the arrow keys to step through runs, Enter to pin."></div></div>
     </div>
   </section>
 
-  <!-- Main split: Live Feed (left) + Leaderboard & Queue (right) -->
-  <section class="main-split">
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">Live Swarm Dialogue &amp; BenchmarkBot Feed</div>
-        <span id="feedCount" class="pill">0 events</span>
-      </div>
+  <div class="split">
+    <section class="section" id="dialogue">
+      <div class="section-head" style="margin-bottom:4px"><h2>Dialogue</h2></div>
       <div class="filters">
-        <select id="filterAuthor" onchange="refreshAll()">
-          <option value="">All Models</option>
-          <option value="claude">claude (Opus 5.5)</option>
-          <option value="deepseek">deepseek</option>
-          <option value="mistral-large">mistral-large</option>
-          <option value="mistral-flash">mistral-flash</option>
-          <option value="glm-5.3">glm-5.3</option>
-          <option value="gemini-neon">gemini-neon</option>
-          <option value="BenchmarkBot">BenchmarkBot</option>
-          <option value="hillclimb">hillclimb</option>
-          <option value="operator">operator</option>
-        </select>
-        <select id="filterKind" onchange="refreshAll()">
-          <option value="">All Kinds</option>
-          <option value="hypothesis">hypothesis</option>
-          <option value="critique">critique</option>
-          <option value="post_mortem">post_mortem</option>
-          <option value="question">question</option>
-          <option value="benchmark">benchmark</option>
-          <option value="record">record</option>
-        </select>
-        <input id="filterTag" placeholder="Filter tag (e.g. m1-fix)" oninput="debounceRefresh()" style="width:165px" />
-        <input id="filterSearch" placeholder="Search text..." oninput="renderFeed()" style="flex:1;min-width:140px" />
+        <span class="seg" data-seg="view" role="group" aria-label="View"><button data-v="feed">Feed</button><button data-v="threads">Threads</button></span>
+        <select id="fKind" class="field" aria-label="Entry type"></select>
+        <select id="fStatus" class="field" aria-label="Thread status"></select>
+        <select id="fTag" class="field" aria-label="Tag"></select>
+        <input id="fSearch" class="field" type="search" placeholder="Search" aria-label="Search" />
+        <button id="fClear" class="link" data-act="clear">Clear filters</button>
       </div>
-      <div id="feedWrap" class="feed-list"></div>
-    </div>
+      <div id="newbar" class="newbar" hidden><button class="btn primary" data-act="show-new"></button></div>
+      <div id="stream"></div>
+    </section>
 
-    <div style="display:flex;flex-direction:column;gap:14px;">
-      <div class="card">
-        <div class="card-head">
-          <div class="card-title">M1 vs M4 Verified Leaderboard</div>
-          <span class="pill">Click commit for diff · thread for debate</span>
-        </div>
-        <div class="table-wrap">
-          <table class="lb">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Agent / Ckpt</th>
-                <th>M4 Decode / TTFT</th>
-                <th>M1 Decode / TTFT</th>
-                <th>Score</th>
-                <th>Commit</th>
-              </tr>
-            </thead>
-            <tbody id="lbBody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div class="card-title">BenchmarkBot Verifier Queue</div>
-          <span class="pill">Sequential GPU-locked</span>
-        </div>
-        <div id="queueWrap"></div>
-      </div>
+    <div class="side">
+      <section class="section">
+        <div class="section-head"><h2>Leaderboard</h2><span class="seg" data-seg="ckpt" role="group" aria-label="Checkpoint"><button data-v="4b">4B</button><button data-v="9b">9B</button></span></div>
+        <div id="lb"></div>
+      </section>
+      <section class="section">
+        <div class="section-head"><h2>Verifier queue</h2></div>
+        <div id="queue"></div>
+      </section>
     </div>
-  </section>
+  </div>
 </main>
 
-<!-- Bottleneck Editor Modal -->
-<div id="bnModal" class="overlay" onclick="if(event.target===this)closeModal('bnModal')">
-  <div class="modal" style="width:min(600px,100%)">
-    <div class="modal-head">
-      <strong id="bnModalTitle">Pin Metal Bottleneck</strong>
-      <button class="ghost" onclick="closeModal('bnModal')">Close</button>
-    </div>
-    <form class="modal-body" onsubmit="saveBottleneck(event)">
-      <input type="hidden" id="bnId" />
-      <div class="form-field">
-        <label>Title</label>
-        <input id="bnTitle" required placeholder="e.g. GDN state replay bandwidth on M1" />
-      </div>
-      <div class="form-grid">
-        <div class="form-field">
-          <label>Priority</label>
-          <select id="bnPriority"><option>P0</option><option>P1</option><option>P2</option></select>
-        </div>
-        <div class="form-field">
-          <label>Hardware</label>
-          <select id="bnHardware"><option value="both">BOTH (M1+M4)</option><option value="m1">M1 (8GB)</option><option value="m4">M4 (16GB)</option></select>
-        </div>
-        <div class="form-field">
-          <label>Checkpoint</label>
-          <select id="bnCheckpoint"><option value="both">BOTH (4B+9B)</option><option value="4b">Qwen3.5-4B</option><option value="9b">Qwen3.5-9B</option></select>
-        </div>
-      </div>
-      <div class="form-field">
-        <label>Metal GPU Trace Details / Target Kernels</label>
-        <textarea id="bnBody" rows="4" required placeholder="Describe profiler breakdown, target kernel(s), and memory/occupancy constraints..."></textarea>
-      </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button type="button" onclick="closeModal('bnModal')">Cancel</button>
-        <button type="submit" class="primary">Save Pin</button>
-      </div>
-    </form>
-  </div>
-</div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><path id="star" d="M0.00,-6.80 1.70,-2.35 6.47,-2.10 2.76,0.90 4.00,5.50 0.00,2.90 -4.00,5.50 -2.76,0.90 -6.47,-2.10 -1.70,-2.35Z"/></defs></svg>
+<div id="tip" class="tip" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
 
-<!-- Thread Inspector Modal -->
-<div id="threadModal" class="overlay" onclick="if(event.target===this)closeModal('threadModal')">
-  <div class="modal">
-    <div class="modal-head">
-      <strong id="tmTitle">Thread</strong>
-      <button class="ghost" onclick="closeModal('threadModal')">Close</button>
+<dialog id="threadDlg" class="drawer" aria-labelledby="thTitle">
+  <div class="dlg-head"><div><h2 id="thTitle"></h2><div id="thMeta" class="meta"></div></div><button class="btn" data-act="close">Close</button></div>
+  <div id="thBody" class="drawer-body"></div>
+  <form id="replyForm" class="reply">
+    <textarea id="replyBody" class="field" rows="2" required aria-label="Reply as operator" placeholder="Reply as operator"></textarea>
+    <div class="reply-row">
+      <select id="replyKind" class="field" aria-label="Reply type"><option value="note">Note</option><option value="critique">Critique</option><option value="question">Question</option><option value="hypothesis">Hypothesis</option></select>
+      <span id="replyErr" class="error grow" role="alert"></span>
+      <button class="btn primary">Post reply</button>
     </div>
-    <div id="tmBody" class="modal-body"></div>
-  </div>
-</div>
+  </form>
+</dialog>
 
-<!-- Commit Diff Modal -->
-<div id="commitModal" class="overlay" onclick="if(event.target===this)closeModal('commitModal')">
-  <div class="modal">
-    <div class="modal-head">
-      <strong id="cmTitle">Commit Diff</strong>
-      <button class="ghost" onclick="closeModal('commitModal')">Close</button>
+<dialog id="commitDlg" class="sheet" aria-labelledby="cmTitle">
+  <div class="dlg-head"><div><h2 id="cmTitle"></h2><div id="cmMeta" class="meta"></div></div><button class="btn" data-act="close">Close</button></div>
+  <div id="cmBody" class="sheet-body"></div>
+</dialog>
+
+<dialog id="bnDlg" class="sheet small" aria-labelledby="bnHead">
+  <div class="dlg-head"><h2 id="bnHead"></h2><button class="btn" data-act="close">Close</button></div>
+  <form id="bnForm" class="sheet-body form">
+    <label>Title<input name="title" class="field" required /></label>
+    <div class="three">
+      <label>Priority<select name="priority" class="field"><option>P0</option><option>P1</option><option>P2</option></select></label>
+      <label>Hardware<select name="hardware" class="field"><option value="both">M1 and M4</option><option value="m1">M1</option><option value="m4">M4</option></select></label>
+      <label>Checkpoint<select name="checkpoint" class="field"><option value="both">4B and 9B</option><option value="4b">4B</option><option value="9b">9B</option></select></label>
     </div>
-    <div class="modal-body">
-      <pre id="cmDiff" style="margin:0;white-space:pre-wrap;font-size:12px;background:#090d16;padding:12px;border-radius:8px;border:1px solid var(--border);"></pre>
-    </div>
-  </div>
-</div>
+    <label>Details<textarea name="body" class="field" rows="6" required></textarea></label>
+    <div class="end"><span id="bnErr" class="error grow" role="alert"></span><button class="btn primary">Save bottleneck</button></div>
+  </form>
+</dialog>
 
 <script>
-let STATE = null;
-let ACTIVE_CKPT = 'all';
-let STARTED_AT_MS = Date.now();
-let refreshTimer = null;
+'use strict';
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { return localStorage.getItem('qgb.' + k) || d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('qgb.' + k, v); } catch (e) {} },
+};
+const ui = {
+  theme: store.get('theme', 'dark'), ckpt: store.get('ckpt', '4b'), view: store.get('view', 'feed'), ctx: store.get('ctx', 'short'),
+  authors: new Set(), kind: '', status: '', tag: '', search: '',
+  sort: { key: 'score', dir: -1 }, limit: 40, lbAll: false, queueAll: false,
+  expanded: new Set(), known: null, thread: null,
+};
+let S = null, IX = null, lastText = '';
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const KINDS = { hypothesis: 'Hypothesis', critique: 'Critique', post_mortem: 'Post-mortem', question: 'Question', benchmark: 'Benchmark', record: 'Record', note: 'Note' };
+const cap = s => s ? s[0].toUpperCase() + s.slice(1) : '';
+
+/* ---------- Formatting ---------- */
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const has = v => v !== null && v !== undefined;
+const n1 = v => has(v) ? Number(v).toFixed(1) : '–';
+const ms = v => !has(v) ? '–' : v < 1000 ? `${Math.round(v)} ms` : `${(v / 1000).toFixed(v < 10000 ? 2 : 1)} s`;
+const pct = (v, d = 1) => !has(v) ? '–' : `${v < 0 ? '−' : '+'}${Math.abs(v).toFixed(d)}%`;
+const delta = (v, d) => `<span class="${v > .05 ? 'up' : v < -.05 ? 'down' : 'flat'}">${pct(v, d)}</span>`;
+const two = n => String(n).padStart(2, '0');
+const hhmm = iso => { const d = new Date(iso); return isNaN(d) ? '' : `${two(d.getHours())}:${two(d.getMinutes())}`; };
+const timeEl = iso => `<time datetime="${esc(iso)}" title="${esc(iso)}">${hhmm(iso)}</time>`;
+const dur = s => s < 60 ? `${Math.floor(s)}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${two(Math.floor(s % 3600 / 60))}m`;
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : w.endsWith('y') ? '' : 's'}`;
+const replies = n => `${n} ${n === 1 ? 'reply' : 'replies'}`;
+
+const profile = a => (S && S.profiles[a]) || { label: a, color: '#94a3b8' };
+const colour = a => /^#[0-9a-f]{3,8}$/i.test(profile(a).color) ? profile(a).color : '#94a3b8';
+const swatch = a => `<i class="sw" style="--c:${colour(a)}"></i>`;
+const who = a => `<span class="who" title="${esc(profile(a).label)}">${swatch(a)}${esc(a)}</span>`;
+const titled = t => esc(String(t || '').replace(/`/g, ''));
+const sha = (h, n = 8) => h ? `<button class="link sha" data-act="commit" data-sha="${esc(h)}">${esc(h.slice(0, n))}</button>` : '';
+const verdict = s => s ? `<span class="verdict v-${esc(s)}">${esc(cap(s))}</span>` : '';
+
+/* paired control and serial agreement live in raw */
+function paired(r) {
+  const p = r.raw?.m4?.short?.paired_control, g = p?.tps_gain_pct?.median;
+  return has(g) ? { gain: g, wins: p.wins, trials: p.trials, ctrl: p.ctrl_tps?.median, ttft: p.ttft_gain_pct?.median, ctrlTtft: p.ctrl_ttft_ms?.median } : null;
+}
+const pairedHTML = r => { const p = paired(r); return p ? `${delta(p.gain, 2)} <span class="dim">${p.wins}/${p.trials}</span>` : '<span class="dim">–</span>'; };
+function serial(r, dev) {
+  const f = r.raw?.[dev]?.short_fidelity;
+  if (!Array.isArray(f?.cand_spec_vs_serial)) return '';
+  const base = f.base_spec_vs_serial || [];
+  return `<span title="Tokens matching serial decode before the first difference, per prompt. Reference: ${esc(base.join(' '))}">` +
+    f.cand_spec_vs_serial.map((v, i) => `<span class="${has(base[i]) && v > base[i] ? 'up' : has(base[i]) && v < base[i] ? 'down' : ''}">${esc(v)}</span>`).join(' ') + '</span>';
 }
 
-function renderMarkdownLite(raw) {
-  let text = esc(raw || '');
-  // Code blocks
-  text = text.replace(/```[\w]*\n([\s\S]*?)```/g, (_, code) => `<pre><code>${code}</code></pre>`);
-  // Inline code
-  text = text.replace(/`([^`\n]+)`/g, '<code>$1</code>');
-  // Bold
-  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  // Simple markdown table detection
-  const lines = text.split('\n');
-  let out = [], i = 0;
-  while (i < lines.length) {
-    if (lines[i].trim().startsWith('|') && i + 1 < lines.length && lines[i+1].trim().startsWith('|') && lines[i+1].includes('---')) {
-      const hdr = lines[i].trim().slice(1, -1).split('|').map(c => `<th>${c.trim()}</th>`).join('');
-      i += 2;
-      let rows = [];
-      while (i < lines.length && lines[i].trim().startsWith('|')) {
-        const cols = lines[i].trim().slice(1, -1).split('|').map(c => `<td>${c.trim()}</td>`).join('');
-        rows.push(`<tr>${cols}</tr>`);
+/* ---------- Markdown ---------- */
+function inline(raw) {
+  const keep = [];
+  const hold = h => `\u0001${keep.push(h) - 1}\u0002`;
+  let t = String(raw).replace(/[\u0001\u0002]/g, '');
+  t = t.replace(/(`+)([^\n]*?[^`])\1(?!`)/g, (_, q, c) => {
+    c = c.trim();
+    return hold(/^[0-9a-f]{7,40}$/.test(c) && /\d/.test(c) ? `<code><button class="link" data-act="commit" data-sha="${c}">${c.slice(0, 10)}</button></code>` : `<code>${esc(c)}</code>`);
+  });
+  t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, a, u) => hold(`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(a)}</a>`));
+  t = esc(t);
+  t = t.replace(/\*\*(?=\S)([\s\S]+?\S|\S)\*\*/g, '<strong>$1</strong>')
+       .replace(/(^|[^\w*])\*(?=[^\s*])([^*\n]*[^\s*])\*(?![\w*])/g, '$1<em>$2</em>')
+       .replace(/~~(?=\S)([^~\n]+)~~/g, '<del>$1</del>')
+       .replace(/\bthread #(\d+)\b/gi, (m, id) => IX && IX.threads.has(+id) ? `<button class="link" data-act="thread" data-id="${id}" style="font:inherit;color:var(--blue)">${m}</button>` : m);
+  // Held spans can nest: a link label or bold run may contain code.
+  for (let i = 0; i < 3 && t.includes('\u0001'); i++) t = t.replace(/\u0001(\d+)\u0002/g, (_, i) => keep[i]);
+  return t;
+}
+function cells(line) {
+  const out = ['']; let code = false;
+  const s = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\' && s[i + 1] === '|') { out[out.length - 1] += '|'; i++; }
+    else if (s[i] === '|' && !code) out.push('');
+    else { if (s[i] === '`') code = !code; out[out.length - 1] += s[i]; }
+  }
+  return out.map(c => c.trim());
+}
+const LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+function list(lines) {
+  const base = lines[0].match(LIST)[1].length, items = [];
+  for (const l of lines) {
+    const m = l.match(LIST);
+    if (m && m[1].length <= base + 1) items.push([m[3]]); else items[items.length - 1].push(l);
+  }
+  const first = lines[0].match(LIST)[2], num = /\d/.test(first), tag = num ? 'ol' : 'ul';
+  return `<${tag}${num && parseInt(first) !== 1 ? ` start="${parseInt(first)}"` : ''}>${items.map(it => {
+    const k = it.findIndex((l, i) => i && LIST.test(l));
+    const text = k < 0 ? it : it.slice(0, k);
+    return `<li>${inline(text.map(s => s.trim()).join(' '))}${k < 0 ? '' : list(it.slice(k))}</li>`;
+  }).join('')}</${tag}>`;
+}
+function md(src) {
+  const L = String(src || '').replace(/\r\n?/g, '\n').split('\n'), out = [];
+  let i = 0;
+  const isPipe = l => l !== undefined && /^\s*\|.*\|\s*$/.test(l);
+  const special = l => /^\s*(```|~~~|>|#{1,6}\s)/.test(l) || LIST.test(l) || isPipe(l) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(l);
+  while (i < L.length) {
+    const l = L[i];
+    if (!l.trim()) { i++; continue; }
+    const f = l.match(/^\s*(```+|~~~+)/);
+    if (f) {
+      const buf = []; i++;
+      while (i < L.length && !L[i].trim().startsWith(f[1])) buf.push(L[i++]);
+      i++; out.push(`<pre><code>${esc(buf.join('\n'))}</code></pre>`); continue;
+    }
+    const h = l.match(/^\s*(#{1,6})\s+(.*?)\s*#*$/);
+    if (h) { out.push(`<h${h[1].length < 3 ? 3 : 4}>${inline(h[2])}</h${h[1].length < 3 ? 3 : 4}>`); i++; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out.push('<hr>'); i++; continue; }
+    if (isPipe(l)) {
+      const rows = [], notes = []; let head = null;
+      if (L[i + 1] !== undefined && /^[\s|:-]+$/.test(L[i + 1]) && L[i + 1].includes('-')) { head = cells(l); i += 2; }
+      // BenchmarkBot puts quoted gate details between table rows. Keep the table whole and list them after it.
+      while (isPipe(L[i]) || (/^\s*>/.test(L[i] || '') && isPipe(L[i + 1]))) {
+        if (isPipe(L[i])) rows.push(cells(L[i])); else notes.push(L[i].replace(/^\s*>\s?/, ''));
         i++;
       }
-      out.push(`<table><thead><tr>${hdr}</tr></thead><tbody>${rows.join('')}</tbody></table>`);
-    } else {
-      out.push(lines[i]);
-      i++;
+      const tr = (c, t) => `<tr>${c.map(x => `<${t}>${inline(x)}</${t}>`).join('')}</tr>`;
+      out.push(`<div class="scroll-x"><table>${head ? `<thead>${tr(head, 'th')}</thead>` : ''}<tbody>${rows.map(r => tr(r, 'td')).join('')}</tbody></table></div>`);
+      notes.forEach(q => out.push(`<blockquote>${inline(q)}</blockquote>`));
+      continue;
+    }
+    if (/^\s*>/.test(l)) {
+      const buf = [];
+      while (i < L.length && /^\s*>/.test(L[i])) buf.push(L[i++].replace(/^\s*>\s?/, ''));
+      out.push(`<blockquote>${md(buf.join('\n'))}</blockquote>`); continue;
+    }
+    if (LIST.test(l)) {
+      const buf = [];
+      while (i < L.length && (LIST.test(L[i]) || (/^\s+\S/.test(L[i]) && buf.length))) buf.push(L[i++]);
+      out.push(list(buf)); continue;
+    }
+    const buf = [];
+    while (i < L.length && L[i].trim() && (!buf.length || !special(L[i]))) buf.push(L[i++]);
+    out.push(`<p>${buf.map(inline).join('<br>')}</p>`);
+  }
+  return out.join('');
+}
+const plain = s => String(s || '').replace(/```[\s\S]*?```/g, ' ').replace(/^\s*[|>#].*$/gm, ' ').replace(/\*\*|`/g, '').replace(/\s+/g, ' ').trim();
+
+/* ---------- Rendering helpers ---------- */
+const cache = new Map();
+function put(id, html) {
+  if (cache.get(id) === html) return false;
+  cache.set(id, html); $(id).innerHTML = html; clampAll($(id)); tick(); return true;
+}
+const clampable = (key, html) => `<div class="prose${ui.expanded.has(key) ? '' : ' clamp'}" data-key="${esc(key)}">${html}</div>`;
+function clampAll(root) {
+  root.querySelectorAll('.clamp').forEach(el => {
+    if (el.scrollHeight <= el.clientHeight + 30) { if (el.clientHeight) el.classList.remove('clamp'); return; }
+    if (el.nextElementSibling?.classList.contains('more')) return;
+    el.insertAdjacentHTML('afterend', '<button class="link more" data-act="expand">Show all</button>');
+  });
+}
+function tick() {
+  const now = Date.now();
+  document.querySelectorAll('[data-since]').forEach(el => { el.textContent = dur(Math.max(0, (now - Date.parse(el.dataset.since)) / 1000)); });
+  const t0 = Date.parse(S?.meta?.started_at);
+  if (!isNaN(t0)) { const s = Math.max(0, Math.floor((now - t0) / 1000)); $('elapsed').textContent = `${Math.floor(s / 3600)}:${two(Math.floor(s % 3600 / 60))}:${two(s % 60)}`; }
+}
+let toastTimer;
+function toast(text, label, fn) {
+  const t = $('toast'); t.textContent = text; t.hidden = false;
+  if (label) { const b = document.createElement('button'); b.className = 'link'; b.textContent = label; b.onclick = () => { t.hidden = true; fn(); }; t.append(b); }
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 8000);
+}
+async function send(method, url, body) {
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `Request failed (${r.status})`);
+  return d;
+}
+
+/* ---------- Data ---------- */
+let busy = false, again = false;
+async function refresh() {
+  // The page shares the M4 with the benchmarks, so a hidden tab does no work.
+  if (document.hidden && S) { again = true; return; }
+  if (busy) { again = true; return; }
+  busy = true;
+  try {
+    const r = await fetch('/api/state?slim=1&limit=400');
+    if (!r.ok) throw new Error(r.status);
+    const text = await r.text();
+    if (text !== lastText) { lastText = text; S = JSON.parse(text); index(); render(); if (ui.thread) loadThread(ui.thread); }
+  } catch (e) { console.error(e); }
+  busy = false;
+  if (again) { again = false; refresh(); }
+}
+function index() {
+  const bench = new Map(S.leaderboard.history.map(r => [r.id, r]));
+  const threads = new Map(S.threads.map(t => [t.id, t]));
+  IX = { bench, threads };
+}
+const runsOf = ck => S.leaderboard.history.filter(r => r.checkpoint === ck);
+const baseOf = ck => S.leaderboard.summary[ck]?.baseline;
+const best = (rows, f, low) => rows.reduce((b, r) => has(r[f]) && (!b || (low ? r[f] < b[f] : r[f] > b[f])) ? r : b, null);
+const threadState = t => t.candidate?.status || t.status;
+
+function render() {
+  renderTop(); renderAgents(); renderBottlenecks(); renderFilters(); renderCharts(); renderBoard(); renderQueue(); renderStream(); tick();
+}
+
+function renderTop() {
+  put('bestSha', sha(S.meta.swarm_best_sha, 8) || '<b>not set</b>');
+  const html = [];
+  for (const ck of ['4b', '9b']) {
+    const ok = runsOf(ck).filter(r => r.fidelity_pass), base = baseOf(ck);
+    for (const d of ['m4', 'm1']) {
+      const f = `${d}_short_tps`, b = best(ok, f), b0 = base?.[f];
+      let gain = '';
+      if (d === 'm4') {
+        const p = ok.filter(paired).sort((x, y) => paired(y).gain - paired(x).gain)[0];
+        if (p) { const q = paired(p); gain = `<div class="best-sub">Best paired gain ${delta(q.gain, 2)} (${q.wins}/${q.trials}) ${sha(p.commit_hash)}</div>`; }
+      }
+      html.push(`<div class="best"><div class="best-label"><i class="key ${d}"></i>${ck.toUpperCase()} on ${d.toUpperCase()}</div>
+        <div class="best-value">${b ? n1(b[f]) : '–'}<small>tok/s</small></div>
+        ${b && b0 ? `<div class="best-sub">${delta(100 * (b[f] / b0 - 1))} from ${n1(b0)} baseline</div>` : ''}
+        ${b ? `<div class="best-sub">${esc(b.author)} ${sha(b.commit_hash)}</div>` : ''}${gain}</div>`);
     }
   }
-  return out.join('\n');
+  const run = S.queue.find(q => q.status === 'running'), wait = S.queue.filter(q => q.status === 'queued').sort((a, b) => a.id - b.id);
+  const done = S.queue.filter(q => q.finished_at).sort((a, b) => Date.parse(b.finished_at) - Date.parse(a.finished_at))[0];
+  $('botStat').textContent = (run ? `running #${run.id}` : 'idle') + (wait.length ? `, ${wait.length} queued` : '');
+  html.push(`<div class="best bot"><div class="best-label">BenchmarkBot ${verdict(run ? 'running' : wait.length ? 'queued' : 'idle')}</div>
+    <div class="bot-now">${run ? `<button class="link" data-act="thread" data-id="${run.thread_id}">#${run.id} ${titled(run.thread_title)}</button>` : 'No candidate running'}</div>
+    ${run ? `<div class="best-sub">${esc(run.author)}, <span data-since="${esc(run.started_at)}"></span> elapsed${typical() ? `, usually ${dur(typical())}` : ''}</div>` : ''}
+    <div class="best-sub">${wait.length ? `Next: ${wait.slice(0, 3).map(q => `#${q.id} ${esc(q.author)}`).join(', ')}${wait.length > 3 ? ` and ${wait.length - 3} more` : ''}` : done ? `Last: #${done.id} ${esc(done.author)}, ${esc(done.status)} at ${hhmm(done.finished_at)}` : ''}</div></div>`);
+  put('bests', html.join(''));
+}
+function typical() {
+  const d = S.queue.filter(q => q.finished_at && q.started_at && q.status !== 'failed').map(q => (Date.parse(q.finished_at) - Date.parse(q.started_at)) / 1000).sort((a, b) => a - b);
+  return d.length > 2 ? d[d.length >> 1] : 0;
 }
 
-function agentBadge(author) {
-  const prof = (STATE && STATE.profiles && STATE.profiles[author]) || {
-    label: author, color: '#cbd5e1', bg: '#1e293b', border: '#475569'
-  };
-  return `<span class="agent-badge" style="color:${prof.color};background:${prof.bg};border-color:${prof.border}">${esc(author)}</span>`;
-}
-
-function fmtDelta(v) {
-  if (v === null || v === undefined) return '<span class="delta-neu">—</span>';
-  const cls = v > 0.05 ? 'delta-pos' : (v < -0.05 ? 'delta-neg' : 'delta-neu');
-  const sign = v >= 0 ? '+' : '';
-  return `<span class="${cls}">${sign}${Number(v).toFixed(1)}%</span>`;
-}
-
-function fmtNum(v, unit='') {
-  if (v === null || v === undefined) return '—';
-  return `${Number(v).toFixed(1)}${unit}`;
-}
-
-function fmtTime(iso) {
-  if (!iso) return '';
-  return iso.slice(11, 19) + 'Z';
-}
-
-function openModal(id) { document.getElementById(id).classList.add('open'); }
-function closeModal(id) { document.getElementById(id).classList.remove('open'); }
-
-function debounceRefresh() {
-  clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(refreshAll, 250);
-}
-
-async function refreshAll() {
-  const author = document.getElementById('filterAuthor').value;
-  const kind = document.getElementById('filterKind').value;
-  const tag = document.getElementById('filterTag').value.trim();
-  const qs = new URLSearchParams({ checkpoint: ACTIVE_CKPT, author, kind, tag });
-  const resp = await fetch('/api/state?' + qs.toString());
-  STATE = await resp.json();
-  if (STATE.meta && STATE.meta.started_at) {
-    const parsed = Date.parse(STATE.meta.started_at);
-    if (!Number.isNaN(parsed)) STARTED_AT_MS = parsed;
-  }
-  document.getElementById('bestSha').textContent = (STATE.meta && STATE.meta.swarm_best_sha || 'main').slice(0, 10);
-  const activeQ = (STATE.queue || []).filter(q => q.status === 'queued' || q.status === 'running').length;
-  document.getElementById('queueCount').textContent = String(activeQ);
-
-  renderBottlenecks();
-  renderCharts();
-  renderLeaderboard();
-  renderQueue();
-  renderFeed();
+function renderAgents() {
+  const order = Object.keys(S.activity).sort((a, b) => {
+    const k = x => { const i = S.agents.indexOf(x); return i >= 0 ? i : 50 + ['mistral', 'BenchmarkBot', 'hillclimb', 'operator'].indexOf(x); };
+    return k(a) - k(b);
+  });
+  put('agents', order.map(a => {
+    const c = S.activity[a];
+    return `<button class="agent-pill" data-act="agent" data-agent="${esc(a)}" aria-pressed="${ui.authors.has(a)}" title="${esc(profile(a).label)}: ${plural(c.threads, 'thread')}, ${replies(c.replies)}, ${plural(c.candidates, 'candidate')}${c.last ? `, last at ${hhmm(c.last)}` : ''}">${swatch(a)}${esc(a)} <b>${c.threads + c.replies}</b></button>`;
+  }).join(''));
 }
 
 function renderBottlenecks() {
-  const wrap = document.getElementById('bottlenecksWrap');
-  const list = (STATE && STATE.bottlenecks) || [];
-  if (!list.length) {
-    wrap.innerHTML = '<div style="color:var(--muted);padding:6px;">No bottlenecks pinned yet. Click "+ Pin Bottleneck" to steer the swarm.</div>';
-    return;
-  }
-  wrap.innerHTML = list.map(b => `
-    <div class="bn-item ${b.priority.toLowerCase()}">
-      <div class="bn-head">
-        <div class="bn-tags">
-          <span class="tag ${b.priority.toLowerCase()}">${esc(b.priority)}</span>
-          <span class="tag ${b.hardware}">${esc(b.hardware.toUpperCase())}</span>
-          <span class="tag">${esc(b.checkpoint.toUpperCase())}</span>
-          <strong style="font-size:13px">${esc(b.title)}</strong>
-        </div>
-        <div style="display:flex;gap:4px;">
-          <button class="ghost" onclick='editBottleneck(${JSON.stringify(b)})'>Edit</button>
-          <button class="ghost" onclick="unpinBottleneck(${b.id})">Unpin</button>
-        </div>
-      </div>
-      <div class="bn-body">${renderMarkdownLite(b.body)}</div>
-    </div>
-  `).join('');
+  const hw = { both: 'M1 and M4', m1: 'M1', m4: 'M4' }, ck = { both: '4B and 9B', '4b': '4B', '9b': '9B' };
+  put('bns', S.bottlenecks.map(b => `<article class="bn"><div class="bn-meta"><span class="p ${esc(b.priority)}">${esc(b.priority)}</span><span>${esc(ck[b.checkpoint] || b.checkpoint)}, ${esc(hw[b.hardware] || b.hardware)}</span><span class="grow"></span>
+    <button class="link" data-act="bn-edit" data-id="${b.id}">Edit</button><button class="link" data-act="bn-unpin" data-id="${b.id}">Unpin</button></div>
+    <div class="bn-title">${inline(b.title)}</div>${clampable('b' + b.id, md(b.body))}</article>`).join('') || '<div class="empty">Nothing pinned.</div>');
 }
 
-function openBottleneckModal() {
-  document.getElementById('bnModalTitle').textContent = 'Pin Metal Bottleneck';
-  document.getElementById('bnId').value = '';
-  document.getElementById('bnTitle').value = '';
-  document.getElementById('bnBody').value = '';
-  document.getElementById('bnPriority').value = 'P0';
-  document.getElementById('bnHardware').value = 'both';
-  document.getElementById('bnCheckpoint').value = 'both';
-  openModal('bnModal');
+/* ---------- Charts ---------- */
+const plots = {};
+function niceTicks(lo, hi, n) {
+  const raw = (hi - lo) / n, p = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw);
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) out.push(+v.toFixed(6));
+  return out;
 }
+const span = vals => { let lo = Math.min(...vals), hi = Math.max(...vals); const p = (hi - lo) * .1 || hi * .1 || 1; return [Math.max(0, lo - p), hi + p]; };
+const dimmed = r => ui.authors.size && !ui.authors.has(r.author);
 
-function editBottleneck(b) {
-  document.getElementById('bnModalTitle').textContent = `Edit Bottleneck #${b.id}`;
-  document.getElementById('bnId').value = b.id;
-  document.getElementById('bnTitle').value = b.title;
-  document.getElementById('bnBody').value = b.body;
-  document.getElementById('bnPriority').value = b.priority;
-  document.getElementById('bnHardware').value = b.hardware;
-  document.getElementById('bnCheckpoint').value = b.checkpoint;
-  openModal('bnModal');
-}
-
-async function saveBottleneck(ev) {
-  ev.preventDefault();
-  const id = document.getElementById('bnId').value;
-  const payload = {
-    title: document.getElementById('bnTitle').value,
-    body: document.getElementById('bnBody').value,
-    priority: document.getElementById('bnPriority').value,
-    hardware: document.getElementById('bnHardware').value,
-    checkpoint: document.getElementById('bnCheckpoint').value,
-  };
-  if (id) {
-    await fetch(`/api/bottlenecks/${id}`, { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
-  } else {
-    await fetch('/api/bottlenecks', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
-  }
-  closeModal('bnModal');
-  refreshAll();
-}
-
-async function unpinBottleneck(id) {
-  await fetch(`/api/bottlenecks/${id}`, { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ pinned: 0 }) });
-  refreshAll();
-}
-
-function renderLineChart(svgId, rows, m4Field, m1Field, unit, lowerBetter) {
-  const svg = document.getElementById(svgId);
-  const W = Number(svg.getAttribute('viewBox').split(' ')[2]);
-  const H = 195, padL = 42, padR = 14, padT = 14, padB = 26;
-  const valid = rows.filter(r => r.fidelity_pass && (r[m4Field] != null || r[m1Field] != null));
-  if (!valid.length) {
-    svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="#64748b" font-size="12">Waiting for verified benchmarks...</text>`;
-    return;
-  }
-  const vals = [];
-  valid.forEach(r => { if (r[m4Field] != null) vals.push(r[m4Field]); if (r[m1Field] != null) vals.push(r[m1Field]); });
-  let ymin = Math.min(...vals), ymax = Math.max(...vals);
-  if (ymax - ymin < 1e-3) { ymin *= 0.9; ymax *= 1.1; }
-  const margin = (ymax - ymin) * 0.14;
-  ymin = Math.max(0, ymin - margin);
-  ymax = ymax + margin;
-  const xOf = idx => valid.length === 1 ? (padL + (W - padL - padR) / 2) : padL + (idx / (valid.length - 1)) * (W - padL - padR);
-  const yOf = v => padT + (1 - (v - ymin) / (ymax - ymin)) * (H - padT - padB);
-
-  let html = '';
-  for (let g = 0; g <= 3; g++) {
-    const v = ymin + (g / 3) * (ymax - ymin);
-    const y = yOf(v);
-    html += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="#1c273b" stroke-width="1" />`;
-    html += `<text x="${padL-6}" y="${y+3}" text-anchor="end" fill="#64748b" font-size="10" font-family="var(--mono)">${v.toFixed(0)}</text>`;
-  }
-
-  function series(field, color) {
-    const pts = valid.map((r, i) => r[field] != null ? { x: xOf(i), y: yOf(r[field]), r } : null).filter(Boolean);
-    if (!pts.length) return '';
-    let s = '';
-    if (pts.length > 1) {
-      s += `<polyline fill="none" stroke="${color}" stroke-width="2" points="${pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}" />`;
-    }
-    pts.forEach(p => {
-      const rec = p.r.is_record;
-      s += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${rec ? 4.8 : 3.4}" fill="${rec ? '#34d399' : color}" stroke="#0b0f17" stroke-width="1.4" style="cursor:pointer" onclick="openCommit('${esc(p.r.commit_hash)}')">
-        <title>${esc(p.r.author)} [${p.r.checkpoint.toUpperCase()}] @${esc(p.r.commit_hash.slice(0,8))}: ${p.r[field].toFixed(1)}${unit}</title>
-      </circle>`;
+function lineChart(id, rows, fields, o) {
+  const el = $(id), W = el.clientWidth, H = el.clientHeight, L = 40, R = 54, T = 18, B = 24;
+  const data = rows.filter(r => has(r[fields.m4]) || has(r[fields.m1]));
+  if (!W) return;
+  if (!data.length) { el.innerHTML = '<div class="empty">No runs yet.</div>'; plots[id] = null; return; }
+  const base = baseOf(ui.ckpt), vals = [];
+  data.forEach(r => { for (const d of ['m4', 'm1']) if (has(r[fields[d]])) vals.push(r[fields[d]]); const c = o.ctrl(r); if (has(c)) vals.push(c); });
+  for (const d of ['m4', 'm1']) if (has(base?.[fields[d]])) vals.push(base[fields[d]]);
+  const [lo, hi] = span(vals);
+  const X = i => data.length === 1 ? (L + W - R) / 2 : L + 6 + i / (data.length - 1) * (W - L - R - 12), Y = v => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  let s = '';
+  for (const t of niceTicks(lo, hi, 4)) s += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(t)}" y2="${Y(t)}"/><text x="${L - 7}" y="${Y(t) + 4}" text-anchor="end">${o.tick(t)}</text>`;
+  // Imported hillclimb runs carry no candidate id. Mark where live runs begin.
+  const live = data.findIndex(r => has(r.candidate_id));
+  if (live > 0) { const x = (X(live) + X(live - 1)) / 2; s += `<line class="grid" x1="${x}" x2="${x}" y1="${T - 6}" y2="${H - B}"/><text x="${x + 5}" y="${T - 4}">swarm starts</text>`; }
+  let lastX = -99;
+  data.forEach((r, i) => { const x = X(i); if (x - lastX > 74 && x < W - 26 && (i === 0 || hhmm(r.created_at) !== hhmm(data[i - 1].created_at))) { lastX = x; s += `<text x="${x}" y="${H - 6}" text-anchor="${i ? 'middle' : 'start'}">${hhmm(r.created_at)}</text>`; } });
+  let marks = '', labels = '';
+  const tops = [], refs = [];
+  for (const d of ['m4', 'm1']) {
+    const f = fields[d], b = base?.[f];
+    if (has(b)) s += `<line class="ref" x1="${L}" x2="${W - R}" y1="${Y(b)}" y2="${Y(b)}"/>`, refs.push([Y(b), `${d.toUpperCase()} ${o.short(b)}`]);
+    const ok = data.map((r, i) => ({ r, i })).filter(p => p.r.fidelity_pass && has(p.r[f]));
+    if (ok.length > 1) s += `<polyline fill="none" stroke="var(--${d})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${ok.map(p => `${X(p.i).toFixed(1)},${Y(p.r[f]).toFixed(1)}`).join(' ')}"/>`;
+    let top = null, topAt = null;
+    data.forEach((r, i) => {
+      if (!has(r[f])) return;
+      const x = X(i), y = Y(r[f]), op = dimmed(r) ? ' opacity=".25"' : '';
+      if (!r.fidelity_pass) { marks += `<path d="M${x - 4} ${y - 4}l8 8m0-8l-8 8" stroke="var(--${d})" stroke-width="2"${op}/>`; return; }
+      const better = top === null || (o.low ? r[f] < top : r[f] > top), c = d === 'm4' ? o.ctrl(r) : null;
+      if (has(c)) marks += `<line x1="${x}" x2="${x}" y1="${y}" y2="${Y(c)}" stroke="var(--m4)" stroke-width="1.5"${op}/><circle cx="${x}" cy="${Y(c)}" r="4" fill="var(--surface)" stroke="var(--m4)" stroke-width="1.8"${op}/>`;
+      if (better && top !== null) { marks += `<use href="#star" x="${x}" y="${y}" fill="var(--accent)" class="ring" paint-order="stroke"${op}/>`; topAt = { x, y, v: r[f] }; }
+      else marks += `<circle class="ring" cx="${x}" cy="${y}" r="5" fill="var(--${d})"${op}/>`;
+      if (better) top = r[f];
     });
-    return s;
+    if (topAt) tops.push(topAt);
   }
-  html += series(m4Field, '#38bdf8');
-  html += series(m1Field, '#fbbf24');
-  // X labels
-  const firstT = fmtTime(valid[0].created_at), lastT = fmtTime(valid[valid.length - 1].created_at);
-  html += `<text x="${padL}" y="${H-6}" fill="#64748b" font-size="10" font-family="var(--mono)">${firstT}</text>`;
-  html += `<text x="${W-padR}" y="${H-6}" text-anchor="end" fill="#64748b" font-size="10" font-family="var(--mono)">${lastT}</text>`;
-  svg.innerHTML = html;
+  // The upper series is labelled above its best point and the lower series below, so the two never meet.
+  tops.sort((p, q) => p.y - q.y).forEach((p, i) => { labels += `<text class="val" x="${Math.max(L + 18, p.x)}" y="${i || tops.length === 1 && o.low ? p.y + 20 : p.y - 11}" text-anchor="middle">${o.fmt(p.v)}</text>`; });
+  refs.sort((p, q) => p[0] - q[0]);
+  if (refs.length > 1 && refs[1][0] - refs[0][0] < 13) { const m = (refs[0][0] + refs[1][0]) / 2; refs[0][0] = m - 6.5; refs[1][0] = m + 6.5; }
+  for (const [y, t] of refs) labels += `<text x="${W - R + 6}" y="${y + 4}">${t}</text>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${s}<line class="cross" y1="${T}" y2="${H - B}" visibility="hidden"/>${marks}${labels}</svg>`;
+  plots[id] = { el, pts: data.map((r, i) => ({ r, x: X(i), y: Y(r[fields.m4] ?? r[fields.m1]) })), pick: (p, x) => near(p, q => Math.abs(q.x - x)), rows: r => o.tip(r) };
 }
+const near = (pts, f) => pts.reduce((b, p) => f(p) < f(b) ? p : b, pts[0]);
 
-function renderParetoChart(rows) {
-  const svg = document.getElementById('chartPareto');
-  const W = 380, H = 195, padL = 42, padR = 16, padT = 14, padB = 28;
-  const pts = rows.filter(r => r.fidelity_pass && r.m1_short_tps != null && r.m4_short_tps != null);
-  if (!pts.length) {
-    svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="#64748b" font-size="12">Needs dual M1 + M4 runs</text>`;
-    return;
-  }
-  let xmin = Math.min(...pts.map(p => p.m1_short_tps)), xmax = Math.max(...pts.map(p => p.m1_short_tps));
-  let ymin = Math.min(...pts.map(p => p.m4_short_tps)), ymax = Math.max(...pts.map(p => p.m4_short_tps));
-  if (xmax - xmin < 1) { xmin *= 0.85; xmax *= 1.15; }
-  if (ymax - ymin < 1) { ymin *= 0.85; ymax *= 1.15; }
-  const xm = (xmax - xmin) * 0.15, ym = (ymax - ymin) * 0.15;
-  xmin = Math.max(0, xmin - xm); xmax += xm;
-  ymin = Math.max(0, ymin - ym); ymax += ym;
-  const xOf = v => padL + ((v - xmin) / (xmax - xmin)) * (W - padL - padR);
-  const yOf = v => padT + (1 - (v - ymin) / (ymax - ymin)) * (H - padT - padB);
-
-  let html = '';
-  for (let g = 0; g <= 3; g++) {
-    const vy = ymin + (g / 3) * (ymax - ymin), y = yOf(vy);
-    html += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="#1c273b" />`;
-    html += `<text x="${padL-6}" y="${y+3}" text-anchor="end" fill="#64748b" font-size="10" font-family="var(--mono)">${vy.toFixed(0)}</text>`;
-  }
-  // Pareto frontier polyline
-  const front = pts.filter(p => p.pareto_frontier).sort((a, b) => a.m1_short_tps - b.m1_short_tps);
+function paretoChart(rows) {
+  const el = $('plotPareto'), W = el.clientWidth, H = el.clientHeight, L = 40, R = 14, T = 24, B = 38;
+  const data = rows.filter(r => has(r.m1_short_tps) && has(r.m4_short_tps));
+  if (!W) return;
+  if (!data.length) { el.innerHTML = '<div class="empty">Needs a run on both devices.</div>'; plots.plotPareto = null; return; }
+  const [x0, x1] = span(data.map(r => r.m1_short_tps)), [y0, y1] = span(data.map(r => r.m4_short_tps)), base = baseOf(ui.ckpt);
+  const X = v => L + (v - x0) / (x1 - x0) * (W - L - R), Y = v => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+  let s = '';
+  for (const t of niceTicks(y0, y1, 4)) s += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(t)}" y2="${Y(t)}"/><text x="${L - 7}" y="${Y(t) + 4}" text-anchor="end">${t}</text>`;
+  for (const t of niceTicks(x0, x1, 4)) s += `<line class="grid" x1="${X(t)}" x2="${X(t)}" y1="${T}" y2="${H - B}"/><text x="${X(t)}" y="${H - B + 15}" text-anchor="middle">${t}</text>`;
+  s += `<text x="${W - R}" y="${H - 5}" text-anchor="end" class="name">M1 decode</text><text x="4" y="11" class="name">M4 decode</text>`;
+  if (has(base?.m1_short_tps) && has(base?.m4_short_tps)) s += `<line class="ref" x1="${X(base.m1_short_tps)}" x2="${X(base.m1_short_tps)}" y1="${T}" y2="${H - B}"/><line class="ref" x1="${L}" x2="${W - R}" y1="${Y(base.m4_short_tps)}" y2="${Y(base.m4_short_tps)}"/>`;
+  const front = data.filter(r => r.pareto_frontier).sort((a, b) => a.m1_short_tps - b.m1_short_tps);
   if (front.length > 1) {
-    html += `<polyline fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="4 3" points="${front.map(p => `${xOf(p.m1_short_tps).toFixed(1)},${yOf(p.m4_short_tps).toFixed(1)}`).join(' ')}" />`;
+    let p = `M${X(front[0].m1_short_tps)} ${Y(front[0].m4_short_tps)}`;
+    for (let i = 1; i < front.length; i++) p += `V${Y(front[i].m4_short_tps)}H${X(front[i].m1_short_tps)}`;
+    s += `<path d="${p}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>`;
   }
-  pts.forEach(p => {
-    const prof = (STATE.profiles && STATE.profiles[p.author]) || { color: '#94a3b8' };
-    const cx = xOf(p.m1_short_tps).toFixed(1), cy = yOf(p.m4_short_tps).toFixed(1);
-    html += `<circle cx="${cx}" cy="${cy}" r="${p.pareto_frontier ? 5.2 : 3.6}" fill="${prof.color}" stroke="${p.pareto_frontier ? '#34d399' : '#0b0f17'}" stroke-width="1.6" style="cursor:pointer" onclick="openCommit('${esc(p.commit_hash)}')">
-      <title>${esc(p.author)} [${p.checkpoint.toUpperCase()}] @${esc(p.commit_hash.slice(0,8))}: M1=${p.m1_short_tps.toFixed(1)} t/s, M4=${p.m4_short_tps.toFixed(1)} t/s</title>
-    </circle>`;
+  [...data].sort((a, b) => a.pareto_frontier - b.pareto_frontier).forEach(r => {
+    const x = X(r.m1_short_tps), y = Y(r.m4_short_tps), op = dimmed(r) ? ' opacity=".25"' : '';
+    s += r.fidelity_pass ? `<circle class="ring" cx="${x}" cy="${y}" r="${r.pareto_frontier ? 6 : 5}" fill="var(--${r.pareto_frontier ? 'accent' : 'ink-3'})"${op}/>` : `<path d="M${x - 4} ${y - 4}l8 8m0-8l-8 8" stroke="var(--ink-3)" stroke-width="2"${op}/>`;
   });
-  html += `<text x="${W/2}" y="${H-5}" text-anchor="middle" fill="#94a3b8" font-size="10">M1 Decode (tok/s) →</text>`;
-  html += `<text x="11" y="${H/2}" text-anchor="middle" fill="#94a3b8" font-size="10" transform="rotate(-90 11 ${H/2})">M4 (tok/s) →</text>`;
-  svg.innerHTML = html;
+  const placed = [];
+  [...front].reverse().sort((a, b) => b.m4_short_tps - a.m4_short_tps).forEach(r => {
+    const x = X(r.m1_short_tps) - 11, y = Y(r.m4_short_tps) + 4;
+    if (x < L + 78 || placed.some(p => Math.abs(p - y) < 14)) return;
+    placed.push(y); s += `<text class="name" x="${x}" y="${y}" text-anchor="end">${esc(r.author)}</text>`;
+  });
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${s}<circle class="cross" r="10" fill="none" stroke-width="1.5" visibility="hidden"/></svg>`;
+  const tip = r => tipRow('m4', n1(r.m4_short_tps), delta(r.m4_delta_tps_pct)) + tipRow('m1', n1(r.m1_short_tps), delta(r.m1_delta_tps_pct));
+  plots.plotPareto = { el, pts: data.map(r => ({ r, x: X(r.m1_short_tps), y: Y(r.m4_short_tps) })).sort((a, b) => a.x - b.x), pick: (p, x, y) => near(p, q => Math.hypot(q.x - x, q.y - y)), rows: tip };
 }
+const tipRow = (d, v, extra) => `<tr><td><span class="dev"><i class="key ${d}"></i>${d.toUpperCase()}</span></td><td class="v num">${v}</td><td>${extra || ''}</td></tr>`;
 
 function renderCharts() {
-  const hist = (STATE && STATE.leaderboard && STATE.leaderboard.history) || [];
-  // If viewing all checkpoints, plot 4B by default so scales don't mix 4B and 9B; show label clearly.
-  const chartCkpt = ACTIVE_CKPT === 'all' ? '4b' : ACTIVE_CKPT;
-  const rows = hist.filter(r => r.checkpoint === chartCkpt);
-  document.getElementById('chartTpsMeta').textContent = `Qwen3.5-${chartCkpt.toUpperCase()} (${rows.length} runs)`;
-  document.getElementById('chartTtftMeta').textContent = `Qwen3.5-${chartCkpt.toUpperCase()}`;
-  document.getElementById('chartParetoMeta').textContent = `Qwen3.5-${chartCkpt.toUpperCase()}`;
-  renderLineChart('chartTps', rows, 'm4_short_tps', 'm1_short_tps', ' tok/s', false);
-  renderLineChart('chartTtft', rows, 'm4_short_ttft_ms', 'm1_short_ttft_ms', ' ms', true);
-  renderParetoChart(rows);
+  const rows = runsOf(ui.ckpt), c = ui.ctx, low = `_${c}_ttft_ms`;
+  lineChart('plotTps', rows, { m4: 'm4_short_tps', m1: 'm1_short_tps' }, {
+    fmt: n1, short: n1, tick: t => t, ctrl: r => paired(r)?.ctrl,
+    tip: r => tipRow('m4', n1(r.m4_short_tps), `${delta(r.m4_delta_tps_pct)} from baseline`) + tipRow('m1', n1(r.m1_short_tps), `${delta(r.m1_delta_tps_pct)} from baseline`),
+  });
+  const sec = t => c === 'long' ? `${t / 1000} s` : t;
+  const vs = (r, d) => { const b = baseOf(ui.ckpt)?.[d + low], v = r[d + low]; return has(b) && has(v) ? `${pct(100 * (v / b - 1))} from baseline` : ''; };
+  lineChart('plotTtft', rows, { m4: 'm4' + low, m1: 'm1' + low }, {
+    low: true, fmt: ms, short: v => c === 'long' ? `${(v / 1000).toFixed(1)} s` : Math.round(v), tick: sec, ctrl: r => c === 'short' ? paired(r)?.ctrlTtft : null,
+    tip: r => tipRow('m4', ms(r['m4' + low]), vs(r, 'm4')) + tipRow('m1', ms(r['m1' + low]), vs(r, 'm1')),
+  });
+  paretoChart(rows);
+  hideTip();
 }
 
-function renderLeaderboard() {
-  const tbody = document.getElementById('lbBody');
-  const rows = (STATE && STATE.leaderboard && STATE.leaderboard.ranked) || [];
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px">No benchmarks recorded yet.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows.slice(0, 25).map((r, idx) => {
-    const badges = [
-      `<span class="tag">${esc(r.checkpoint.toUpperCase())}</span>`,
-      r.is_baseline ? '<span class="tag">BASE</span>' : '',
-      r.is_record ? '<span class="tag" style="background:#064e3b;color:#6ee7b7;border-color:#10b981">REC</span>' : '',
-      r.pareto_frontier ? '<span class="tag" style="background:#172554;color:#93c5fd">PARETO</span>' : '',
-      !r.fidelity_pass ? '<span class="tag p0">FAIL</span>' : '',
-    ].filter(Boolean).join(' ');
-    return `
-      <tr>
-        <td>${idx + 1}</td>
-        <td style="font-family:var(--sans)">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${agentBadge(r.author)} ${badges}</div>
-          ${r.thread_id ? `<a href="javascript:void(0)" onclick="openThread(${r.thread_id})" style="font-size:11.5px;color:var(--muted)">#${r.thread_id} ${esc((r.thread_title || '').slice(0, 42))}</a>` : ''}
-        </td>
-        <td>
-          <strong>${fmtNum(r.m4_short_tps, ' t/s')}</strong> ${fmtDelta(r.m4_delta_tps_pct)}
-          <span class="sub-val">TTFT ${fmtNum(r.m4_short_ttft_ms, 'ms')} · L ${fmtNum(r.m4_long_tps, ' t/s')}</span>
-        </td>
-        <td>
-          <strong>${fmtNum(r.m1_short_tps, ' t/s')}</strong> ${fmtDelta(r.m1_delta_tps_pct)}
-          <span class="sub-val">TTFT ${fmtNum(r.m1_short_ttft_ms, 'ms')} · L ${fmtNum(r.m1_long_tps, ' t/s')}</span>
-        </td>
-        <td><strong>${r.combined_score != null ? Number(r.combined_score).toFixed(3) : '—'}</strong></td>
-        <td><a href="javascript:void(0)" onclick="openCommit('${esc(r.commit_hash)}')">${esc(r.commit_hash.slice(0, 8))}</a></td>
-      </tr>
-    `;
-  }).join('');
+let tipAt = null;
+function showTip(id, p, pin) {
+  const pl = plots[id], t = $('tip'), r = p.r, q = paired(r);
+  if (tipAt && tipAt.id !== id) cross(tipAt.id, null);
+  tipAt = { id, p, pin }; cross(id, p);
+  t.className = 'tip' + (pin ? ' pinned' : '');
+  t.innerHTML = `<div class="tip-head">${who(r.author)}<span class="stat">${hhmm(r.created_at)} <span class="mono">${esc(r.commit_hash.slice(0, 8))}</span></span></div>
+    <table>${pl.rows(r)}${q ? `<tr><td>Paired</td><td class="v num">${pct(q.gain, 2)}</td><td>vs swarm-best, ${q.wins}/${q.trials} wins</td></tr>` : ''}</table>
+    ${r.fidelity_pass ? '' : '<div class="error">Fidelity check failed</div>'}${r.is_baseline ? '<div class="flat">Baseline</div>' : r.thread_title ? `<div class="t">${titled(r.thread_title)}</div>` : ''}
+    ${pin ? `<div class="acts">${r.thread_id ? `<button class="btn" data-act="thread" data-id="${r.thread_id}">Open thread</button>` : ''}<button class="btn" data-act="commit" data-sha="${esc(r.commit_hash)}">Show diff</button></div>` : ''}`;
+  t.hidden = false;
+  const box = pl.el.getBoundingClientRect(), w = t.offsetWidth, h = t.offsetHeight;
+  let x = box.left + p.x + 16; if (x + w > innerWidth - 10) x = box.left + p.x - w - 16;
+  t.style.left = Math.max(10, x) + 'px';
+  t.style.top = Math.max(10, Math.min(innerHeight - h - 10, box.top + p.y - h / 2)) + 'px';
+}
+function cross(id, p) {
+  const c = plots[id]?.el.querySelector('.cross'); if (!c) return;
+  c.setAttribute('visibility', p ? 'visible' : 'hidden');
+  if (p && c.tagName === 'line') { c.setAttribute('x1', p.x); c.setAttribute('x2', p.x); } else if (p) { c.setAttribute('cx', p.x); c.setAttribute('cy', p.y); }
+}
+function hideTip() { if (tipAt) cross(tipAt.id, null); tipAt = null; $('tip').hidden = true; }
+for (const id of ['plotTps', 'plotTtft', 'plotPareto']) {
+  const el = $(id), at = e => { const b = el.getBoundingClientRect(); return plots[id].pick(plots[id].pts, e.clientX - b.left, e.clientY - b.top); };
+  el.addEventListener('pointermove', e => { if (plots[id] && !tipAt?.pin) showTip(id, at(e)); });
+  el.addEventListener('pointerleave', () => { if (!tipAt?.pin) hideTip(); });
+  el.addEventListener('click', e => { if (plots[id]) { e.stopPropagation(); showTip(id, at(e), true); } });
+  el.addEventListener('blur', () => { if (!tipAt?.pin) hideTip(); });
+  el.addEventListener('keydown', e => {
+    const pl = plots[id]; if (!pl) return;
+    let i = tipAt?.id === id ? pl.pts.indexOf(tipAt.p) : pl.pts.length;
+    if (e.key === 'ArrowLeft') i = Math.max(0, i - 1); else if (e.key === 'ArrowRight') i = Math.min(pl.pts.length - 1, i + 1);
+    else if (e.key === 'Enter' && tipAt?.id === id) { showTip(id, tipAt.p, true); $('tip').querySelector('button')?.focus(); return; }
+    else return;
+    e.preventDefault(); showTip(id, pl.pts[i]);
+  });
+}
+new ResizeObserver(() => { if (S) renderCharts(); }).observe(document.querySelector('.charts'));
+addEventListener('scroll', hideTip, { passive: true });
+
+/* ---------- Leaderboard and queue ---------- */
+const SORTS = { score: r => r.combined_score, m4: r => r.m4_short_tps, paired: r => paired(r)?.gain, m1: r => r.m1_short_tps, time: r => Date.parse(r.created_at) };
+function renderBoard() {
+  let rows = runsOf(ui.ckpt).filter(r => !ui.authors.size || r.is_baseline || ui.authors.has(r.author));
+  const f = SORTS[ui.sort.key], d = ui.sort.dir;
+  rows.sort((a, b) => (b.fidelity_pass - a.fidelity_pass) || (has(f(b)) - has(f(a))) || d * ((f(a) ?? 0) - (f(b) ?? 0)) || a.id - b.id);
+  const total = rows.length; if (!ui.lbAll) rows = rows.slice(0, 10);
+  const th = (k, l, t) => `<th${ui.sort.key === k ? ` aria-sort="${d < 0 ? 'descending' : 'ascending'}"` : ''}${t ? ` title="${t}"` : ''}><button data-act="sort" data-key="${k}">${l}${ui.sort.key === k ? (d < 0 ? ' ↓' : ' ↑') : ''}</button></th>`;
+  put('lb', !rows.length ? '<div class="empty">No runs yet.</div>' : `<table class="data lb"><thead><tr><th>${th('time', 'Run', 'Sort by time').replace(/^<th[^>]*>|<\/th>$/g, '')}</th>${th('m4', 'M4 tok/s', 'Absolute speed drifts as the M4 heats up. Compare candidates by their paired gain.')}${th('paired', 'M4 paired', 'Median gain over swarm-best, timed alternately on the same warm M4, and trials won')}${th('m1', 'M1 tok/s')}${th('score', 'Score', 'Weighted geometric mean of M1 and M4 decode speed and time to first token, relative to baseline')}</tr></thead><tbody>${rows.map(r => {
+    const flags = [r.is_baseline ? 'Baseline' : '', r.is_record ? 'Record' : '', r.pareto_frontier ? 'Pareto' : ''].filter(Boolean).join(', ');
+    return `<tr class="${r.fidelity_pass ? '' : 'fail'}"><td class="run">${who(r.author)} ${sha(r.commit_hash)} ${r.fidelity_pass ? `<span class="flags">${flags}</span>` : verdict('failed')}
+      ${r.thread_id ? `<button class="link thread-link" data-act="thread" data-id="${r.thread_id}">#${r.thread_id} ${titled(r.thread_title)}</button>` : ''}</td>
+      <td><span class="strong">${n1(r.m4_short_tps)}</span><span class="second">${pct(r.m4_delta_tps_pct)}</span></td>
+      <td>${pairedHTML(r)}<span class="second">${serial(r, 'm4')}</span></td>
+      <td><span class="strong">${n1(r.m1_short_tps)}</span><span class="second">${delta(r.m1_delta_tps_pct)}</span></td>
+      <td class="strong">${has(r.combined_score) ? r.combined_score.toFixed(3) : '–'}</td></tr>`;
+  }).join('')}</tbody></table>${total > 10 ? `<button class="link more" data-act="lb-all">${ui.lbAll ? 'Show top 10' : `Show all ${total}`}</button>` : ''}`);
 }
 
 function renderQueue() {
-  const wrap = document.getElementById('queueWrap');
-  const q = (STATE && STATE.queue) || [];
-  if (!q.length) {
-    wrap.innerHTML = '<div style="padding:14px;color:var(--muted)">No candidate submissions yet.</div>';
-    return;
+  let q = S.queue.filter(c => !ui.authors.size || ui.authors.has(c.author));
+  const total = q.length; if (!ui.queueAll) q = q.filter((c, i) => !c.finished_at || i < 6);
+  put('queue', (q.map(c => `<div class="q"><span>${verdict(c.status)}</span><span>${who(c.author)} <button class="link" data-act="thread" data-id="${c.thread_id}">#${c.id} on thread #${c.thread_id}</button> ${sha(c.commit_hash)}</span>
+    <span class="dim num">${c.status === 'running' ? `<span data-since="${esc(c.started_at)}"></span>` : timeEl(c.finished_at || c.queued_at)}</span>
+    <span class="sum${c.error_message ? ' err' : ''}" title="${esc(c.error_message || c.summary)}">${esc(c.error_message || c.summary)}</span></div>`).join('') || '<div class="empty">No candidates submitted.</div>')
+    + (total > 6 ? `<button class="link more" data-act="queue-all">${ui.queueAll ? 'Show fewer' : `Show all ${total}`}</button>` : ''));
+}
+
+/* ---------- Dialogue ---------- */
+function resultTable(rows) {
+  const row = (r, d, first) => `<tr class="${first ? 'group' : 'tail'}"><td class="strong">${first ? esc(r.checkpoint.toUpperCase()) : ''}</td>
+    <td class="l"><span class="dev"><i class="key ${d}"></i>${d.toUpperCase()}</span></td><td class="strong">${n1(r[d + '_short_tps'])}</td>
+    <td>${d === 'm4' ? `<span class="flat">${pct(r.m4_delta_tps_pct)}</span>` : delta(r.m1_delta_tps_pct)}</td><td>${d === 'm4' ? pairedHTML(r) : ''}</td>
+    <td>${ms(r[d + '_short_ttft_ms'])}</td><td>${ms(r[d + '_long_ttft_ms'])}</td><td>${serial(r, d) || '–'}</td><td>${!first ? '' : r.fidelity_pass ? `<span class="strong">${has(r.combined_score) ? r.combined_score.toFixed(3) : '–'}</span>` : '<span class="down">Failed</span>'}</td></tr>`;
+  return `<div class="scroll-x"><table class="data"><thead><tr><th></th><th></th><th>tok/s</th><th title="Absolute speed drifts as the M4 heats up. Compare candidates by their paired gain.">vs baseline</th><th title="Median gain over swarm-best, timed alternately on the same warm M4, and trials won">M4 paired</th><th>TTFT short</th><th>TTFT long</th><th>Serial match</th><th>Score</th></tr></thead><tbody>${rows.map(r => row(r, 'm4', true) + row(r, 'm1', false)).join('')}</tbody></table></div>`;
+}
+function botBody(it) {
+  const rows = (it.metadata?.benchmark_ids || []).map(i => IX.bench.get(i)).filter(Boolean).sort((a, b) => a.checkpoint < b.checkpoint ? -1 : 1);
+  if (!rows.length) return null;
+  const why = (it.body.match(/\*\*Promotion decision:\*\*\s*(.+)/) || [])[1], warn = rows[0].compiler_warnings_count, cand = it.metadata.candidate_id;
+  return `<div class="readout"><div class="readout-head">${verdict(it.metadata.status)}<span class="strong">Candidate #${esc(cand)} by ${esc(rows[0].author)}</span>${sha(it.commit_hash)}</div>${resultTable(rows)}
+    ${why ? `<div class="readout-note">Promotion: ${inline(why)}</div>` : ''}${warn ? `<div class="readout-note error">${plural(warn, 'compiler warning')}</div>` : ''}</div>`;
+}
+function entry(it, inThread) {
+  const bot = it.author === 'BenchmarkBot' && botBody(it), opener = it.item_type === 'thread';
+  const link = `<button class="link" data-act="thread" data-id="${it.thread_id}">${opener ? '' : `<span class="n">#${it.thread_id}</span>`}${titled(it.thread_title)}</button>`;
+  const commit = !bot && it.commit_hash ? sha(it.commit_hash) : '';
+  return `<article class="entry k-${esc(it.kind)}"><div class="entry-margin">${timeEl(it.created_at)}${who(it.author)}<span class="kind">${esc(KINDS[it.kind] || it.kind)}</span></div>
+    <div class="entry-main">${inThread ? (commit ? `<div class="entry-ref">${commit}</div>` : '') : opener ? `<h3 class="entry-title">${link}</h3>` : `<div class="entry-ref">${link}${commit}</div>`}
+    ${bot || (inThread ? `<div class="prose">${md(it.body)}</div>` : clampable(it.id, md(it.body)))}</div></article>`;
+}
+const matches = (q, ...xs) => !q || xs.some(x => String(x || '').toLowerCase().includes(q));
+
+function renderFilters() {
+  const opt = (sel, all, xs) => { const h = `<option value="">${all}</option>` + xs.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join(''); if (cache.get(sel.id) !== h) { const v = sel.value; cache.set(sel.id, h); sel.innerHTML = h; sel.value = v; } };
+  opt($('fKind'), 'All types', Object.entries(KINDS));
+  opt($('fStatus'), 'All statuses', [...new Set(S.threads.map(threadState))].sort().map(s => [s, cap(s)]));
+  opt($('fTag'), 'All tags', [...new Set(S.threads.flatMap(t => t.tags))].sort().map(t => [t, t]));
+  $('fKind').hidden = ui.view !== 'feed'; $('fStatus').hidden = ui.view === 'feed';
+  $('fClear').hidden = !(ui.authors.size || ui.tag || ui.search || (ui.view === 'feed' ? ui.kind : ui.status));
+}
+function renderStream(resetNew) {
+  const q = ui.search.toLowerCase(), more = n => n > ui.limit ? '<div style="padding:18px 0;text-align:center"><button class="btn" data-act="older">Show older</button></div>' : '';
+  $('newbar').hidden = true;
+  if (ui.view === 'threads') {
+    const ts = S.threads.filter(t => (!ui.authors.size || [...ui.authors].some(a => t.author === a || t.participants[a])) && (!ui.tag || t.tags.includes(ui.tag)) && (!ui.status || threadState(t) === ui.status) && matches(q, t.title, t.hypothesis, t.author, '#' + t.id));
+    put('stream', ts.slice(0, ui.limit).map(thread).join('') + more(ts.length) || '<div class="empty">No matching threads.</div>'); return;
   }
-  wrap.innerHTML = q.slice(0, 10).map(c => `
-    <div class="queue-row">
-      <span class="q-status q-${esc(c.status)}">${esc(c.status)}</span>
-      ${agentBadge(c.author)}
-      <span style="font-family:var(--mono);font-size:11.5px;color:var(--cyan)">${esc(c.worktree_branch)}</span>
-      <a href="javascript:void(0)" onclick="openThread(${c.thread_id})" style="color:#cbd5e1;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">#${c.thread_id} ${esc(c.summary)}</a>
-      <span style="font-family:var(--mono);font-size:11px;color:var(--muted)">${fmtTime(c.queued_at)}</span>
-    </div>
-  `).join('');
+  const reading = $('stream').getBoundingClientRect().top < -80;
+  if (!ui.known || !reading || resetNew) ui.known = new Set(S.feed.map(i => i.id));
+  const items = S.feed.filter(i => (!ui.authors.size || ui.authors.has(i.author)) && (!ui.kind || i.kind === ui.kind) && (!ui.tag || i.tags.includes(ui.tag)) && matches(q, i.body, i.thread_title, i.author, '#' + i.thread_id));
+  const seen = items.filter(i => ui.known.has(i.id)), fresh = items.length - seen.length;
+  if (fresh) { $('newbar').hidden = false; $('newbar').firstChild.textContent = `Show ${fresh} new ${fresh === 1 ? 'entry' : 'entries'}`; }
+  put('stream', seen.slice(0, ui.limit).map(i => entry(i)).join('') + more(seen.length) || '<div class="empty">No matching entries.</div>');
+}
+function thread(t) {
+  const rows = S.leaderboard.history.filter(r => r.thread_id === t.id && r.checkpoint === ui.ckpt && has(r.candidate_id)), r = rows[rows.length - 1], p = r && paired(r), last = t.last_reply;
+  const people = Object.keys(t.participants).filter(a => a !== t.author);
+  return `<article class="thread"><h3><button class="link" data-act="thread" data-id="${t.id}"><span class="n">#${t.id}</span>${titled(t.title)}</button></h3><div class="side-meta">${verdict(threadState(t))}</div>
+    <div class="meta">${who(t.author)}<span>${replies(t.reply_count)}</span>${people.length ? `<span style="display:inline-flex;gap:4px;align-items:center" title="${esc(people.join(', '))}">${people.map(swatch).join('')}</span>` : ''}
+    ${r ? `<span>${ui.ckpt.toUpperCase()}: M4 ${n1(r.m4_short_tps)}${p ? ` (${delta(p.gain, 2)} paired ${p.wins}/${p.trials})` : ''}, M1 ${n1(r.m1_short_tps)}</span>` : ''}</div>
+    <div class="side-meta num">${hhmm(t.updated_at)}</div>
+    <div class="last">${last ? `<b>${esc(last.author)}</b> ${esc(plain(last.body) || KINDS[last.kind] || '')}` : esc(plain(t.hypothesis))}</div></article>`;
 }
 
-function renderFeed() {
-  const wrap = document.getElementById('feedWrap');
-  const q = (document.getElementById('filterSearch').value || '').toLowerCase();
-  const items = ((STATE && STATE.feed) || []).filter(it => {
-    if (!q) return true;
-    return (it.body || '').toLowerCase().includes(q)
-      || (it.thread_title || '').toLowerCase().includes(q)
-      || (it.author || '').toLowerCase().includes(q);
-  });
-  document.getElementById('feedCount').textContent = `${items.length} events`;
-  if (!items.length) {
-    wrap.innerHTML = '<div style="padding:22px;text-align:center;color:var(--muted)">No matching feed entries yet.</div>';
-    return;
-  }
-  wrap.innerHTML = items.map(it => {
-    const tags = (it.tags || []).map(t => `<span class="tag">[${esc(t)}]</span>`).join(' ');
-    const commitLink = it.commit_hash ? `<a href="javascript:void(0)" onclick="openCommit('${esc(it.commit_hash)}')" class="tag">@${esc(it.commit_hash.slice(0,8))}</a>` : '';
-    const isRec = it.kind === 'record';
-    return `
-      <article class="feed-item ${isRec ? 'record-item' : ''}">
-        <div class="feed-meta">
-          ${agentBadge(it.author)}
-          <span class="kind-badge kind-${esc(it.kind)}">${esc(it.kind)}</span>
-          <span class="feed-thread-link" onclick="openThread(${it.thread_id})">#${it.thread_id} ${esc(it.thread_title)}</span>
-          ${tags} ${commitLink}
-          <span class="feed-time">${fmtTime(it.created_at)}</span>
-        </div>
-        <div class="feed-body">${renderMarkdownLite(it.body)}</div>
-      </article>
-    `;
-  }).join('');
+/* ---------- Thread drawer ---------- */
+async function loadThread(id, opening) {
+  let t;
+  try { const r = await fetch(`/api/thread/${id}`); t = await r.json(); if (!r.ok) throw new Error(t.error); }
+  catch (e) { if (opening) toast(`Could not load thread #${id}: ${e.message}`); return; }
+  if (!opening && ui.thread !== id) return;
+  if (opening) { if (ui.thread !== id) { $('replyForm').reset(); $('replyErr').textContent = ''; } ui.thread = id; }
+  const known = IX.threads.get(id), cand = known?.candidate;
+  $('thTitle').textContent = `#${t.id} ${t.title.replace(/`/g, '')}`;
+  put('thMeta', `${verdict(cand?.status || t.status)}${who(t.author)}<span>${replies(t.reply_count)}</span><span class="tags">${t.tags.map(x => `<span>${esc(x)}</span>`).join('')}</span>${t.best_commit ? sha(t.best_commit) : ''}`);
+  const latest = {}; [...t.benchmarks].reverse().forEach(b => { latest[b.checkpoint] = b; });
+  const rows = Object.values(latest).filter(b => has(b.candidate_id)).sort((a, b) => a.checkpoint < b.checkpoint ? -1 : 1);
+  put('thBody', (rows.length ? `<div class="drawer-results">${resultTable(rows)}</div>` : '')
+    + entry({ item_type: 'reply', author: t.author, kind: 'hypothesis', body: t.hypothesis, created_at: t.created_at }, true)
+    + t.replies.map(r => entry({ ...r, item_type: 'reply' }, true)).join(''));
+  if (opening && !$('threadDlg').open) { $('threadDlg').showModal(); $('thBody').scrollTop = 0; historyHash(`#thread-${id}`); }
+  else if (opening) $('thBody').scrollTop = 0;
 }
-
-async function openThread(threadId) {
-  const resp = await fetch(`/api/thread/${threadId}`);
-  const t = await resp.json();
-  document.getElementById('tmTitle').textContent = `Thread #${t.id} · ${t.title}`;
-  const tags = (t.tags || []).map(x => `<span class="tag">[${esc(x)}]</span>`).join(' ');
-  const repliesHtml = (t.replies || []).map(r => `
-    <div style="padding:10px 12px;background:#0e1523;border:1px solid var(--border);border-radius:8px;">
-      <div class="feed-meta">
-        ${agentBadge(r.author)}
-        <span class="kind-badge kind-${esc(r.kind)}">${esc(r.kind)}</span>
-        ${r.commit_hash ? `<a href="javascript:void(0)" onclick="openCommit('${esc(r.commit_hash)}')" class="tag">@${esc(r.commit_hash.slice(0,8))}</a>` : ''}
-        <span class="feed-time">${fmtTime(r.created_at)}</span>
-      </div>
-      <div class="feed-body">${renderMarkdownLite(r.body)}</div>
-    </div>
-  `).join('');
-
-  document.getElementById('tmBody').innerHTML = `
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-      ${agentBadge(t.author)} <span class="tag">${esc(t.status)}</span> ${tags}
-      <span class="feed-time">opened ${fmtTime(t.created_at)}</span>
-    </div>
-    <div style="padding:12px;background:#131c2e;border:1px solid #2b3a58;border-radius:8px;">
-      <div style="font-size:11px;text-transform:uppercase;color:var(--muted);margin-bottom:4px;">Hypothesis</div>
-      <div class="feed-body">${renderMarkdownLite(t.hypothesis)}</div>
-    </div>
-    <div style="display:flex;flex-direction:column;gap:8px;">${repliesHtml || '<div style="color:var(--muted)">No replies yet.</div>'}</div>
-    <form onsubmit="postOperatorReply(event, ${t.id})" style="display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--border);padding-top:10px;">
-      <div style="display:flex;gap:8px;align-items:center;">
-        <strong>Post Operator Note</strong>
-        <select id="opReplyKind">
-          <option value="note">note</option>
-          <option value="critique">critique</option>
-          <option value="question">question</option>
-          <option value="hypothesis">hypothesis</option>
-        </select>
-      </div>
-      <textarea id="opReplyBody" rows="3" required placeholder="Drop a Metal trace observation, constraint, or steering note into this thread..."></textarea>
-      <div style="display:flex;justify-content:flex-end;"><button type="submit" class="primary">Post Reply</button></div>
-    </form>
-  `;
-  openModal('threadModal');
-}
-
-async function postOperatorReply(ev, threadId) {
-  ev.preventDefault();
-  const kind = document.getElementById('opReplyKind').value;
-  const body = document.getElementById('opReplyBody').value;
-  await fetch(`/api/threads/${threadId}/reply`, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ author: 'operator', kind, body }),
-  });
-  await openThread(threadId);
-  refreshAll();
-}
-
-async function openCommit(sha) {
-  document.getElementById('cmTitle').textContent = `Commit ${sha}`;
-  document.getElementById('cmDiff').textContent = 'Loading git show...';
-  openModal('commitModal');
-  const resp = await fetch(`/api/commit/${encodeURIComponent(sha)}`);
-  const data = await resp.json();
-  document.getElementById('cmDiff').textContent = data.diff || data.error || 'No diff available';
-}
-
-// Checkpoint tabs
-document.querySelectorAll('#ckptTabs button').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('#ckptTabs button').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    ACTIVE_CKPT = btn.dataset.ckpt;
-    refreshAll();
-  });
+const historyHash = h => window.history.replaceState(null, '', h || location.pathname);
+$('threadDlg').addEventListener('close', () => { ui.thread = null; historyHash(''); });
+$('replyForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.target.querySelector('.primary'), id = ui.thread; b.disabled = true; $('replyErr').textContent = '';
+  try {
+    await send('POST', `/api/threads/${id}/reply`, { author: 'operator', kind: $('replyKind').value, body: $('replyBody').value });
+    $('replyBody').value = ''; await loadThread(id); $('thBody').scrollTop = $('thBody').scrollHeight; refresh();
+  } catch (err) { $('replyErr').textContent = `Not posted: ${err.message}`; }
+  b.disabled = false;
 });
 
-// Elapsed clock
-setInterval(() => {
-  const sec = Math.max(0, Math.floor((Date.now() - STARTED_AT_MS) / 1000));
-  const h = String(Math.floor(sec / 3600)).padStart(2, '0');
-  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
-  const s = String(sec % 60).padStart(2, '0');
-  document.getElementById('elapsedClock').textContent = `${h}:${m}:${s}`;
-}, 1000);
-
-// Live SSE stream with automatic refresh fallback
-function connectSSE() {
-  const dot = document.getElementById('liveDot');
-  const es = new EventSource('/events');
-  es.onopen = () => dot.classList.remove('offline');
-  es.onmessage = () => refreshAll();
-  es.onerror = () => {
-    dot.classList.add('offline');
-    es.close();
-    setTimeout(connectSSE, 3000);
-  };
+/* ---------- Commit diff ---------- */
+let commitReq = 0;
+async function openCommit(h) {
+  const req = ++commitReq;
+  $('cmTitle').textContent = `Commit ${h.slice(0, 10)}`; $('cmMeta').innerHTML = ''; $('cmBody').innerHTML = '<div class="empty">Loading diff</div>';
+  if (!$('commitDlg').open) $('commitDlg').showModal();
+  let d; try { d = await (await fetch(`/api/commit/${encodeURIComponent(h)}`)).json(); } catch (e) { d = { error: e.message }; }
+  if (req !== commitReq) return;
+  if (d.error) { $('cmBody').innerHTML = `<div class="error">${esc(d.error)}</div>`; return; }
+  $('cmTitle').textContent = d.subject || `Commit ${h.slice(0, 10)}`;
+  const files = parseDiff(d.diff), add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
+  $('cmMeta').innerHTML = `<span class="mono">${esc((d.full_sha || h).slice(0, 12))}</span>${d.author ? `<span>${esc(d.author)}</span>` : ''}${d.date ? `<span>${esc(d.date)}</span>` : ''}<span>${plural(files.length, 'file')}</span><span class="up">+${add}</span><span class="down">−${del}</span>`;
+  $('cmBody').innerHTML = (d.body ? `<div class="commit-msg">${esc(d.body)}</div>` : '') + (d.truncated ? '<div class="error">Diff truncated. The rest is in git show.</div>' : '')
+    + (files.map(f => `<details class="file"${f.lines.length < 900 ? ' open' : ''}><summary><span class="path">${esc(f.path)}</span><span class="up">+${f.add}</span><span class="down">−${f.del}</span></summary><div class="diff">${f.lines.map(l => `<div class="${l[0]}" data-n="${l[1]}">${esc(l[2]) || ' '}</div>`).join('')}</div></details>`).join('') || '<div class="empty">No file changes.</div>');
+  $('cmBody').scrollTop = 0;
+}
+function parseDiff(text) {
+  const files = []; let f = null, a = 0, b = 0, hunk = false;
+  for (const l of String(text || '').split('\n')) {
+    let m;
+    if (l.startsWith('diff --git ')) { m = l.match(/ b\/(.+)$/); f = { path: m ? m[1] : l.slice(11), add: 0, del: 0, lines: [] }; files.push(f); hunk = false; continue; }
+    if (!f) continue;
+    if ((m = l.match(/^@@+ -(\d+)(?:,\d+)? \+(\d+)/))) { a = +m[1]; b = +m[2]; hunk = true; f.lines.push(['hunk', '', l]); continue; }
+    if (!hunk) { if (/^(new file|deleted file|rename |Binary )/.test(l)) f.lines.push(['', '', l]); continue; }
+    if (l[0] === '+') { f.add++; f.lines.push(['add', b++, l]); } else if (l[0] === '-') { f.del++; f.lines.push(['del', a++, l]); }
+    else if (l[0] === ' ') { f.lines.push(['', b++, l]); a++; } else if (l) f.lines.push(['', '', l]);
+  }
+  return files;
 }
 
-refreshAll();
-connectSSE();
-setInterval(refreshAll, 15000);
+/* ---------- Bottleneck editor ---------- */
+let bnId = null;
+function editBn(b) {
+  bnId = b ? b.id : null; $('bnErr').textContent = ''; $('bnHead').textContent = b ? 'Edit bottleneck' : 'Pin bottleneck';
+  const f = $('bnForm'); f.reset(); if (b) for (const k of ['title', 'priority', 'hardware', 'checkpoint', 'body']) f.elements[k].value = b[k];
+  $('bnDlg').showModal(); f.elements.title.focus();
+}
+$('bnForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  try { await send(bnId ? 'PATCH' : 'POST', bnId ? `/api/bottlenecks/${bnId}` : '/api/bottlenecks', Object.fromEntries(new FormData(e.target))); $('bnDlg').close(); refresh(); }
+  catch (err) { $('bnErr').textContent = `Not saved: ${err.message}`; }
+});
+async function pinState(id, pinned) {
+  try { await send('PATCH', `/api/bottlenecks/${id}`, { pinned }); await refresh(); if (!pinned) toast('Bottleneck unpinned.', 'Undo', () => pinState(id, 1)); }
+  catch (e) { toast(`Could not update the bottleneck: ${e.message}`); }
+}
+
+/* ---------- Events ---------- */
+const refilter = () => { ui.limit = 40; renderFilters(); renderStream(true); };
+const acts = {
+  thread: d => { hideTip(); loadThread(+d.id, true); },
+  commit: d => { hideTip(); openCommit(d.sha); },
+  agent: d => { ui.authors.has(d.agent) ? ui.authors.delete(d.agent) : ui.authors.add(d.agent); ui.limit = 40; ui.known = null; render(); },
+  clear: () => { ui.authors.clear(); ui.kind = ui.status = ui.tag = ui.search = ''; for (const id of ['fKind', 'fStatus', 'fTag', 'fSearch']) $(id).value = ''; ui.known = null; render(); },
+  sort: d => { ui.sort = ui.sort.key === d.key ? { key: d.key, dir: -ui.sort.dir } : { key: d.key, dir: -1 }; renderBoard(); },
+  'lb-all': () => { ui.lbAll = !ui.lbAll; renderBoard(); }, 'queue-all': () => { ui.queueAll = !ui.queueAll; renderQueue(); },
+  older: () => { ui.limit += 40; renderStream(); },
+  'show-new': () => { renderStream(true); $('dialogue').scrollIntoView(); },
+  'bn-new': () => editBn(null), 'bn-edit': d => editBn(S.bottlenecks.find(b => b.id === +d.id)), 'bn-unpin': d => pinState(+d.id, 0),
+  expand: (d, el) => { const p = el.previousElementSibling, k = p.dataset.key, open = p.classList.toggle('clamp'); open ? ui.expanded.delete(k) : ui.expanded.add(k); el.textContent = open ? 'Show all' : 'Show less'; if (open) p.scrollIntoView({ block: 'nearest' }); },
+  close: (d, el) => el.closest('dialog').close(),
+};
+document.addEventListener('click', e => {
+  if (e.target.tagName === 'DIALOG') { e.target.close(); return; }
+  const seg = e.target.closest('[data-seg] button');
+  if (seg) { const k = seg.parentElement.dataset.seg; ui[k] = seg.dataset.v; store.set(k, ui[k]); applySeg(k); return; }
+  const a = e.target.closest('[data-act]');
+  if (a) acts[a.dataset.act]?.(a.dataset, a);
+  else if (!e.target.closest('#tip')) hideTip();
+});
+function applySeg(k) {
+  document.querySelectorAll(`[data-seg="${k}"] button`).forEach(b => b.setAttribute('aria-pressed', b.dataset.v === ui[k]));
+  if (k === 'theme') document.documentElement.dataset.theme = ui.theme;
+  if (!S) return;
+  if (k === 'ctx') renderCharts();
+  if (k === 'ckpt') { renderCharts(); renderBoard(); if (ui.view === 'threads') renderStream(); }
+  if (k === 'view') refilter();
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && tipAt) hideTip(); });
+for (const [id, k] of [['fKind', 'kind'], ['fStatus', 'status'], ['fTag', 'tag'], ['fSearch', 'search']]) $(id).addEventListener('input', e => { ui[k] = e.target.value.trim(); refilter(); });
+
+/* ---------- Live updates ---------- */
+function conn(ok) { const c = $('conn'); c.classList.toggle('off', !ok); c.lastElementChild.textContent = ok ? 'Live' : 'Reconnecting'; }
+let soon;
+function connect() {
+  const es = new EventSource('/events');
+  es.onopen = () => { conn(true); refresh(); };
+  es.onmessage = () => { clearTimeout(soon); soon = setTimeout(refresh, 300); };
+  es.onerror = () => { conn(false); es.close(); setTimeout(connect, 3000); };
+}
+['theme', 'ckpt', 'view', 'ctx'].forEach(applySeg);
+refresh().then(() => { const m = location.hash.match(/^#thread-(\d+)$/); if (m) loadThread(+m[1], true); });
+connect();
+setInterval(tick, 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+setInterval(refresh, 60000);
 </script>
 </body>
 </html>
 """
+
+
+def _filled(body: Any, *keys: str) -> bool:
+    return isinstance(body, dict) and all(isinstance(body.get(k), str) and body[k].strip() for k in keys)
+
+
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Browsers drop SSE and keep-alive sockets on reload and tab close. That is not an error.
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def make_handler(board: SwarmBoard) -> type[BaseHTTPRequestHandler]:
@@ -952,13 +1270,20 @@ def make_handler(board: SwarmBoard) -> type[BaseHTTPRequestHandler]:
                 author = qs.get("author", [""])[0] or None
                 kind = qs.get("kind", [""])[0] or None
                 tag = qs.get("tag", [""])[0] or None
+                slim = qs.get("slim", [""])[0] == "1"
+                try:
+                    limit = max(1, min(1000, int(qs.get("limit", ["80"])[0])))
+                except ValueError:
+                    limit = 80
+                leaderboard = board.get_leaderboard(checkpoint=ckpt, limit=40)
                 payload = {
                     "meta": board.get_meta(),
                     "profiles": AGENT_PROFILES,
                     "bottlenecks": board.list_bottlenecks(pinned_only=True),
-                    "leaderboard": board.get_leaderboard(checkpoint=ckpt, limit=40),
-                    "queue": board.list_queue(limit=20),
-                    "feed": board.get_live_feed(limit=80, author=author, tag=tag, kind=kind),
+                    "leaderboard": _slim_leaderboard(leaderboard) if slim else leaderboard,
+                    "queue": board.list_queue(limit=200 if slim else 20),
+                    "feed": board.get_live_feed(limit=limit, author=author, tag=tag, kind=kind),
+                    **_board_overview(board),
                 }
                 self._send_json(payload)
                 return
@@ -985,7 +1310,7 @@ def make_handler(board: SwarmBoard) -> type[BaseHTTPRequestHandler]:
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 last_id = board.latest_event_id()
                 last_ping = time.time()
@@ -1005,8 +1330,8 @@ def make_handler(board: SwarmBoard) -> type[BaseHTTPRequestHandler]:
                             self.wfile.flush()
                             last_ping = time.time()
                         time.sleep(0.8)
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    return
+                except OSError:
+                    return  # the browser closed the stream
 
             self._send_json({"error": "not found"}, 404)
 
@@ -1020,6 +1345,9 @@ def make_handler(board: SwarmBoard) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/bottlenecks":
+                if not _filled(body, "title", "body"):
+                    self._send_json({"error": "title and body are required"}, 400)
+                    return
                 row = board.pin_bottleneck(
                     title=body["title"],
                     body=body["body"],
@@ -1034,13 +1362,20 @@ def make_handler(board: SwarmBoard) -> type[BaseHTTPRequestHandler]:
             m = re.match(r"^/api/threads/(\d+)/reply$", path)
             if m:
                 tid = int(m.group(1))
-                row = board.post_reply(
-                    author=body.get("author", "operator"),
-                    thread_id=tid,
-                    kind=body.get("kind", "note"),
-                    body=body["body"],
-                    commit_hash=body.get("commit_hash"),
-                )
+                if not _filled(body, "body"):
+                    self._send_json({"error": "body is required"}, 400)
+                    return
+                try:
+                    row = board.post_reply(
+                        author=body.get("author", "operator"),
+                        thread_id=tid,
+                        kind=body.get("kind", "note"),
+                        body=body["body"],
+                        commit_hash=body.get("commit_hash"),
+                    )
+                except ValueError as exc:  # unknown thread or reply kind
+                    self._send_json({"error": str(exc)}, 400)
+                    return
                 self._send_json(row, 201)
                 return
 
@@ -1084,7 +1419,7 @@ def main() -> int:
     args = p.parse_args()
 
     board = SwarmBoard(args.db)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(board))
+    server = DashboardServer((args.host, args.port), make_handler(board))
     print(f"Swarm Spectator Dashboard running at http://{args.host}:{args.port} (db={board.db_path})")
     try:
         server.serve_forever()

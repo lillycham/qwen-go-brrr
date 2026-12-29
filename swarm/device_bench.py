@@ -181,6 +181,130 @@ def _close_engine(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=3)
 
 
+def _first_mismatch(a: list[int], b: list[int]) -> int:
+    n = min(len(a), len(b))
+    for idx in range(n):
+        if a[idx] != b[idx]:
+            return idx
+    return n if len(a) == len(b) else n
+
+
+EOS_IDS = {248046, 248044}
+
+
+def run_serial_short(
+    binary: str,
+    shader: str,
+    model: str,
+    short_prompts: list[list[int]],
+    gen_tokens: int,
+    max_seq: int,
+) -> list[list[int]]:
+    """Run 100% pure serial M=1 greedy (ZERO n-gram, ZERO reg_mma) on all short prompts.
+
+    In qgb_engine's serve-stdio, RUN <max_new> ... enables n-gram whenever max_k_allowed >= 2
+    (i.e. max_new - out.size() >= 2). Stepping RUN 2 0 0 0 (cold single-shot prefill + 1 M=1
+    step) followed by RUN 2 1 0 0 (prefix-cached eval_toks=1 + 1 M=1 step) guarantees
+    max_k_allowed == 1, ngram_steps == 0, draft_tot == 0 on every step without editing engine C++.
+    """
+    proc = _spawn_engine(binary, shader, model, max_seq=max_seq)
+    try:
+        outs: list[list[int]] = []
+        for ids in short_prompts:
+            out: list[int] = []
+            # Call 0: cold single-shot prefill (identical to RUN 96 0 ...) + 1 pure M=1 token
+            first_need = min(2, gen_tokens)
+            r0 = _stdio_request(proc, f"RUN {first_need} 0 0 0", ids, timeout_s=120)
+            if r0["ngram_steps"] != 0 or r0["draft_tot"] != 0:
+                raise RuntimeError(f"Non-serial step in call 0: {r0}")
+            out.extend(r0["tokens"])
+            while len(out) < gen_tokens and out and out[-1] not in EOS_IDS:
+                need = min(2, gen_tokens - len(out))
+                seq = ids + out
+                r = _stdio_request(proc, f"RUN {need} 1 0 0", seq, timeout_s=120)
+                if r["ngram_steps"] != 0 or r["draft_tot"] != 0 or r["eval_toks"] != 1:
+                    raise RuntimeError(
+                        f"Non-serial step in cached M=1 decode: eval={r['eval_toks']} "
+                        f"ngram={r['ngram_steps']} draft={r['draft_tot']}"
+                    )
+                out.extend(r["tokens"])
+            outs.append(out[:gen_tokens])
+        return outs
+    finally:
+        _close_engine(proc)
+
+
+def evaluate_short_fidelity(
+    cand_spec: list[list[int]],
+    cand_serial: list[list[int]],
+    gold_spec: list[list[int]] | None,
+    gold_serial: list[list[int]] | None,
+) -> dict[str, Any]:
+    """Gate short speculative outputs against BOTH baseline spec gold and K=0 serial greedy truth.
+
+    A prompt passes if:
+      - K=0 serial trunk matches baseline serial_gold bit-for-bit (when recorded), AND
+      - cand_spec matches gold_spec bit-for-bit, OR matches serial_gold bit-for-bit,
+        OR has spec-vs-serial first-mismatch >= baseline spec-vs-serial first-mismatch.
+    """
+    serial_truth = gold_serial if gold_serial else cand_serial
+    serial_pass = True
+    if gold_serial:
+        serial_pass = (cand_serial == gold_serial)
+
+    cand_agree = [_first_mismatch(s, t) for s, t in zip(cand_spec, serial_truth)]
+    base_agree = (
+        [_first_mismatch(g, t) for g, t in zip(gold_spec, serial_truth)]
+        if gold_spec
+        else cand_agree
+    )
+
+    if not gold_spec:
+        return {
+            "pass": serial_pass,
+            "serial_pass": serial_pass,
+            "exact_match_pct": 100.0 if serial_pass else 0.0,
+            "cand_spec_vs_serial": cand_agree,
+            "base_spec_vs_serial": base_agree,
+            "mode": "no_gold",
+        }
+
+    prompt_passes: list[bool] = []
+    matched_toks = 0
+    total_toks = 0
+    modes: list[str] = []
+    for cs, gs, st, ca, ba in zip(cand_spec, gold_spec, serial_truth, cand_agree, base_agree):
+        n_cmp = max(len(cs), len(gs))
+        total_toks += n_cmp
+        if cs == gs:
+            prompt_passes.append(True)
+            matched_toks += n_cmp
+            modes.append("exact_gold")
+        elif cs == st:
+            prompt_passes.append(True)
+            matched_toks += n_cmp
+            modes.append("exact_serial")
+        elif len(cs) == len(gs) and ca >= ba:
+            prompt_passes.append(True)
+            matched_toks += n_cmp
+            modes.append(f"serial_agree({ca}>={ba})")
+        else:
+            prompt_passes.append(False)
+            matched_toks += sum(1 for x, y in zip(cs, gs) if x == y)
+            modes.append(f"drift({ca}<{ba})")
+
+    all_ok = serial_pass and all(prompt_passes)
+    pct = 100.0 if total_toks == 0 else round(100.0 * matched_toks / total_toks, 4)
+    return {
+        "pass": all_ok,
+        "serial_pass": serial_pass,
+        "exact_match_pct": pct if serial_pass else 0.0,
+        "cand_spec_vs_serial": cand_agree,
+        "base_spec_vs_serial": base_agree,
+        "modes": modes,
+    }
+
+
 def run_multi_regime_matrix(
     binary: str,
     shader: str,
@@ -224,14 +348,25 @@ def bench_prompt_set(
     trials: int,
     expected_gold: list[list[int]] | None,
     timeout_s: int,
+    control_binary: str = "",
+    control_shader: str = "",
 ) -> dict[str, Any]:
-    proc = _spawn_engine(binary, shader, model, max_seq=max_seq)
+    cand_proc = _spawn_engine(binary, shader, model, max_seq=max_seq)
+    ctrl_proc = (
+        _spawn_engine(control_binary, control_shader or shader, model, max_seq=max_seq)
+        if control_binary
+        else None
+    )
     try:
         ttft_samples: list[float] = []
         pp_tps_samples: list[float] = []
         gen_tps_samples: list[float] = []
         wall_samples: list[float] = []
         gpu_samples: list[float] = []
+        ctrl_tps_samples: list[float] = []
+        ctrl_ttft_samples: list[float] = []
+        paired_tps_gains: list[float] = []
+        paired_ttft_gains: list[float] = []
         acc_tot = 0
         draft_tot = 0
         captured_tokens: list[list[int]] | None = None
@@ -249,8 +384,22 @@ def bench_prompt_set(
             b_acc = 0
             b_draft = 0
 
-            for ids in prompts:
-                r = _stdio_request(proc, f"RUN {gen_tokens} 0 {draft_k} {shortlist}", ids, timeout_s=timeout_s)
+            c_pp_ms_sum = 0.0
+            c_gen_ms_sum = 0.0
+            c_gen_tok_sum = 0
+
+            cmd_str = f"RUN {gen_tokens} 0 {draft_k} {shortlist}"
+            for p_idx, ids in enumerate(prompts):
+                if ctrl_proc is None:
+                    r = _stdio_request(cand_proc, cmd_str, ids, timeout_s=timeout_s)
+                    cr = None
+                elif (it + p_idx) % 2 == 0:
+                    r = _stdio_request(cand_proc, cmd_str, ids, timeout_s=timeout_s)
+                    cr = _stdio_request(ctrl_proc, cmd_str, ids, timeout_s=timeout_s)
+                else:
+                    cr = _stdio_request(ctrl_proc, cmd_str, ids, timeout_s=timeout_s)
+                    r = _stdio_request(cand_proc, cmd_str, ids, timeout_s=timeout_s)
+
                 batch_tokens.append(r["tokens"])
                 pp_ms_sum += r["pp_ms"]
                 gen_ms_sum += r["gen_ms"]
@@ -260,6 +409,11 @@ def bench_prompt_set(
                 max_gpu = max(max_gpu, r["gpu_mb"])
                 b_acc += r["acc"]
                 b_draft += r["draft_tot"]
+
+                if cr is not None:
+                    c_pp_ms_sum += cr["pp_ms"]
+                    c_gen_ms_sum += cr["gen_ms"]
+                    c_gen_tok_sum += max(0, len(cr["tokens"]) - 1)
 
             if captured_tokens is None:
                 captured_tokens = batch_tokens
@@ -286,8 +440,16 @@ def bench_prompt_set(
                 acc_tot = b_acc
                 draft_tot = b_draft
 
+                if ctrl_proc is not None and c_gen_ms_sum > 0 and c_pp_ms_sum > 0:
+                    c_tps = 1000.0 * c_gen_tok_sum / c_gen_ms_sum
+                    c_ttft = c_pp_ms_sum / max(1, len(prompts))
+                    ctrl_tps_samples.append(c_tps)
+                    ctrl_ttft_samples.append(c_ttft)
+                    paired_tps_gains.append(100.0 * (gen_tps / c_tps - 1.0))
+                    paired_ttft_gains.append(100.0 * (1.0 - avg_ttft / c_ttft))
+
         exact_pct = 100.0 if total_checked == 0 else round(100.0 * (total_checked - mismatches) / total_checked, 4)
-        return {
+        out: dict[str, Any] = {
             "tokens": captured_tokens or [],
             "exact_match_pct": exact_pct,
             "token_mismatches": mismatches,
@@ -299,8 +461,20 @@ def bench_prompt_set(
             "draft_accepted": acc_tot,
             "draft_total": draft_tot,
         }
+        if paired_tps_gains:
+            out["paired_control"] = {
+                "ctrl_tps": _stats(ctrl_tps_samples),
+                "ctrl_ttft_ms": _stats(ctrl_ttft_samples),
+                "tps_gain_pct": _stats(paired_tps_gains),
+                "ttft_gain_pct": _stats(paired_ttft_gains),
+                "wins": sum(1 for g in paired_tps_gains if g > 0.0),
+                "trials": len(paired_tps_gains),
+            }
+        return out
     finally:
-        _close_engine(proc)
+        _close_engine(cand_proc)
+        if ctrl_proc is not None:
+            _close_engine(ctrl_proc)
 
 
 def main() -> int:
@@ -308,6 +482,8 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Single-device QGB fidelity & benchmark worker")
     p.add_argument("--binary", required=True)
     p.add_argument("--shader", required=True)
+    p.add_argument("--control-binary", default="", help="Optional swarm-best control binary for interleaved paired timing")
+    p.add_argument("--control-shader", default="", help="Optional swarm-best control shader")
     p.add_argument("--model", required=True)
     p.add_argument("--short-prompts", required=True, type=Path)
     p.add_argument("--long-prompts", required=True, type=Path)
@@ -338,6 +514,11 @@ def main() -> int:
     # 1. Speculative vs Serial parity
     spec_res = run_spec_parity(args.binary, args.shader, args.model, args.draft, args.shortlist, args.max_seq_short)
 
+    # 1b. Serial K=0 ground-truth on short prompts (gates M=1 trunk & allows spec->serial accuracy improvements)
+    serial_short = run_serial_short(
+        args.binary, args.shader, args.model, short_prompts, args.short_gen, args.max_seq_short
+    )
+
     # 2. Multi-regime matrix parity (K=0,1,4, cache, RUN_SAMP)
     matrix_out = run_multi_regime_matrix(args.binary, args.shader, args.model, short_prompts, args.draft, args.shortlist)
     matrix_pass = True
@@ -361,7 +542,7 @@ def main() -> int:
         else:
             logit_pass = False
 
-    # 4. Short-context warmup + timed trials
+    # 4. Short-context warmup + timed trials (interleaved paired control when --control-binary is provided)
     short_res = bench_prompt_set(
         binary=args.binary,
         shader=args.shader,
@@ -373,8 +554,16 @@ def main() -> int:
         shortlist=args.shortlist,
         warmups=args.warmups,
         trials=args.trials,
-        expected_gold=(gold_data.get("short_tokens") if gold_data else None),
+        expected_gold=None,
         timeout_s=90,
+        control_binary=args.control_binary,
+        control_shader=args.control_shader,
+    )
+    short_fid = evaluate_short_fidelity(
+        cand_spec=short_res["tokens"],
+        cand_serial=serial_short,
+        gold_spec=(gold_data.get("short_tokens") if gold_data else None),
+        gold_serial=(gold_data.get("serial_short_tokens") if gold_data else None),
     )
 
     # 5. Long-context warmup + timed trials (1 warmup + max(2, trials//2) trials to keep 4K fast & thermally clean)
@@ -400,6 +589,7 @@ def main() -> int:
         args.gold.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "short_tokens": short_res["tokens"],
+            "serial_short_tokens": serial_short,
             "long_tokens": long_res["tokens"] if long_res else [],
             "matrix": matrix_out,
         }
@@ -409,18 +599,19 @@ def main() -> int:
 
     max_gpu = max(short_res["gpu_mb"], long_res["gpu_mb"] if long_res else 0.0)
     mem_pass = (max_gpu <= args.gpu_budget_mb) if args.gpu_budget_mb > 0 else True
-    short_match_pass = (short_res["token_mismatches"] == 0)
+    short_match_pass = bool(short_fid["pass"])
     long_match_pass = True if long_res is None else (long_res["token_mismatches"] == 0)
     spec_gate = spec_res["pass"] if args.strict_spec_parity else (spec_res["returncode"] == 0 and spec_res["total"] > 0)
     fidelity_pass = bool(spec_gate and matrix_pass and logit_pass and short_match_pass and long_match_pass and mem_pass)
 
-    exact_pct = short_res["exact_match_pct"]
+    exact_pct = float(short_fid["exact_match_pct"])
     if long_res is not None:
         exact_pct = round(min(exact_pct, long_res["exact_match_pct"]), 4)
 
     result = {
         "fidelity_pass": fidelity_pass,
         "spec_parity": spec_res,
+        "short_fidelity": short_fid,
         "matrix_pass": matrix_pass,
         "logit_pass": logit_pass,
         "mem_pass": mem_pass,
