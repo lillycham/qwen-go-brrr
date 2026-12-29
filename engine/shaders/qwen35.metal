@@ -630,7 +630,7 @@ kernel void deltanet_gates_f32(
     B_out[(ulong)t * p.H_v + hv] = 1.0f / (1.0f + exp(-b));
 }
 
-kernel void gdn_step_replay_f32(
+kernel void gdn_step_replay_f32_pair(
     device const float*       Q      [[buffer(0)]],
     device const float*       K      [[buffer(1)]],
     device const float*       V      [[buffer(2)]],
@@ -650,10 +650,12 @@ kernel void gdn_step_replay_f32(
     uint sg   = tpitg.y;
     uint hv   = tgpig.y;
     uint hk   = hv >> 1;
-    uint iv   = tgpig.x * 4 + sg;
+    uint iv   = (tgpig.x * 4 + sg) * 2;
 
     device float* s_row = S + ((ulong)hv * 128 + iv) * 128;
     float4 ls = *(device const float4*)(s_row + lane * 4);
+
+    float4 ls2 = *(device const float4*)(s_row + 128 + lane * 4);
 
     for (uint t = 0; t < p.n_rep; ++t) {
         uint k_off  = (t * p.H_k + hk) * 128 + lane * 4;
@@ -661,13 +663,20 @@ kernel void gdn_step_replay_f32(
         float decay = exp(pend_G[t * p.H_v + hv]);
         float beta  = pend_B[t * p.H_v + hv];
         float v_val = pend_V[(t * p.H_v + hv) * 128 + iv];
+        float v2 = pend_V[(t * p.H_v + hv) * 128 + iv + 1];
 
         ls *= decay;
+        ls2 *= decay;
         float sk = simd_sum(dot(ls, kv));
+        float sk2 = simd_sum(dot(ls2, kv));
         ls += ((v_val - sk) * beta) * kv;
+        ls2 += ((v2 - sk2) * beta) * kv;
     }
 
-    if (p.keep) *(device float4*)(s_row + lane * 4) = ls;
+    if (p.keep) {
+        *(device float4*)(s_row + lane * 4) = ls;
+        *(device float4*)(s_row + 128 + lane * 4) = ls2;
+    }
 
     for (uint t = 0; t < p.T; ++t) {
         uint qk_off = (t * p.H_k + hk) * 128 + lane * 4;
@@ -676,15 +685,24 @@ kernel void gdn_step_replay_f32(
         float decay = exp(G[t * p.H_v + hv]);
         float beta  = B[t * p.H_v + hv];
         float v_val = V[(t * p.H_v + hv) * 128 + iv];
+        float v2 = V[(t * p.H_v + hv) * 128 + iv + 1];
 
         ls *= decay;
+        ls2 *= decay;
         float sk = simd_sum(dot(ls, kv));
+        float sk2 = simd_sum(dot(ls2, kv));
         ls += ((v_val - sk) * beta) * kv;
+        ls2 += ((v2 - sk2) * beta) * kv;
         float out_v = simd_sum(dot(ls, qv));
+        float out2 = simd_sum(dot(ls2, qv));
+        if (lane == 0) O[(t * p.H_v + hv) * 128 + iv + 1] = out2;
         if (lane == 0) O[(t * p.H_v + hv) * 128 + iv] = out_v;
     }
 
-    if (!p.keep) *(device float4*)(s_row + lane * 4) = ls;
+    if (!p.keep) {
+        *(device float4*)(s_row + lane * 4) = ls;
+        *(device float4*)(s_row + 128 + lane * 4) = ls2;
+    }
 }
 
 kernel void deltanet_gated_norm_f16(

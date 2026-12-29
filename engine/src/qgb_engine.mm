@@ -351,7 +351,7 @@ struct QgbEngine {
         pso_conv1d_rep      = make_pso("deltanet_conv1d_replay");
         pso_qk_l2           = make_pso("deltanet_qk_l2norm");
         pso_gates           = make_pso("deltanet_gates_f32");
-        pso_gdn_rep         = make_pso("gdn_step_replay_f32");
+        pso_gdn_rep         = make_pso("gdn_step_replay_f32_pair");
         pso_gated_norm      = make_pso("deltanet_gated_norm_f16");
         pso_attn_prep_q     = make_pso("attn_prep_q_rope");
         pso_attn_prep_kv_q4 = make_pso("attn_prep_kv_rope_q4_strided");
@@ -600,7 +600,7 @@ struct QgbEngine {
             [enc setBuffer:pend_G[pend_slot][sub] offset:0 atIndex:9];
             [enc setBuffer:pend_B[pend_slot][sub] offset:0 atIndex:10];
             [enc setBytes:&rp length:sizeof(rp) atIndex:11];
-            [enc dispatchThreadgroups:MTLSizeMake(32, cfg.linear_num_value_heads, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(16, cfg.linear_num_value_heads, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         [enc endEncoding];
@@ -985,7 +985,7 @@ struct QgbEngine {
                     [enc setBuffer:pend_G[prev_slot][sub] offset:0 atIndex:9];
                     [enc setBuffer:pend_B[prev_slot][sub] offset:0 atIndex:10];
                     [enc setBytes:&rp length:sizeof(rp) atIndex:11];
-                    [enc dispatchThreadgroups:MTLSizeMake(32, cfg.linear_num_value_heads, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake(16, cfg.linear_num_value_heads, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 }
 
