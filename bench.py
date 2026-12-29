@@ -12,6 +12,7 @@ p.add_argument('--trials', type=int, default=5)
 p.add_argument('--draft', type=int, default=4)
 p.add_argument('--shortlist', type=int, default=49152)
 p.add_argument('--control-binary')
+p.add_argument('--control-model')
 p.add_argument('--control-shader')
 a = p.parse_args()
 if a.trials < 5:
@@ -56,8 +57,8 @@ def stats(xs):
 
 
 @contextlib.contextmanager
-def engine(binary, shader):
-    command = [binary, '--model', a.model, '--shader', shader, '--max-seq', '1024', '--mode', 'serve-stdio']
+def engine(binary, shader, model):
+    command = [binary, '--model', model, '--shader', shader, '--max-seq', '1024', '--mode', 'serve-stdio']
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
             yield proc
@@ -77,9 +78,9 @@ def summary(rows):
 
 results = {}
 with contextlib.ExitStack() as stack:
-    engines = [stack.enter_context(engine(a.binary, a.shader))]
+    engines = [stack.enter_context(engine(a.binary, a.shader, a.model))]
     if a.control_binary:
-        engines.append(stack.enter_context(engine(a.control_binary, a.control_shader or a.shader)))
+        engines.append(stack.enter_context(engine(a.control_binary, a.control_shader or a.shader, a.control_model or a.model)))
     rows = [[] for _ in engines]
     for i in range(a.trials + 2):
         order = range(len(engines))
