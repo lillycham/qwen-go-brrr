@@ -21,35 +21,40 @@ gold = None if a.record else json.loads(a.gold.read_text())
 def timeout(*_):
     raise TimeoutError('engine request')
 signal.signal(signal.SIGALRM, timeout)
-def run(proc):
-    tokens, gen, pp, accepted, drafts = [], 0, 0, 0, 0
+
+
+def request(proc, ids):
     start = time.perf_counter()
-    for ids in prompts:
-        signal.alarm(45)
-        print('RUN', 96, 0, a.draft, a.shortlist, len(ids), *ids, file=proc.stdin, flush=True)
-        for line in proc.stdout:
-            if line.startswith('OK '):
-                break
-        else:
-            raise RuntimeError('engine exited')
-        signal.alarm(0)
-        fields = line.split()
-        output = list(map(int, fields[10:]))
-        if len(output) != 96 or int(fields[4]) != len(output) or int(fields[1]):
-            raise ValueError(line)
-        pp += float(fields[3])
-        gen += float(fields[5])
-        accepted += int(fields[6])
-        drafts += int(fields[7])
-        tokens.append(output)
+    signal.alarm(45)
+    print('RUN', 96, 0, a.draft, a.shortlist, len(ids), *ids, file=proc.stdin, flush=True)
+    for line in proc.stdout:
+        if line.startswith('OK '):
+            break
+    else:
+        raise RuntimeError('engine exited')
+    signal.alarm(0)
+    fields = line.split()
+    output = list(map(int, fields[10:]))
+    if len(output) != 96 or int(fields[4]) != len(output) or int(fields[1]):
+        raise ValueError(line)
     wall = 1000 * (time.perf_counter() - start)
+    return output, float(fields[3]), float(fields[5]), int(fields[6]), int(fields[7]), wall
+
+
+def aggregate(batch):
+    tokens, pp, gen, accepted, drafts, wall = map(list, zip(*batch))
+    pp, gen, accepted, drafts, wall = map(sum, (pp, gen, accepted, drafts, wall))
     if gold is not None and tokens != gold:
         raise ValueError('greedy token mismatch ' + str([(i,j,x,y) for i,(r,s) in enumerate(zip(tokens,gold)) for j,(x,y) in enumerate(zip(r,s)) if x!=y][:3]))
     return tokens, dict(tps=95000*len(tokens)/gen, wall_ms=wall, pp_ms=pp, gen_ms=gen,
                         overhead_ms=wall-pp-gen, accepted=accepted, drafts=drafts)
+
+
 def stats(xs):
     return dict(median=statistics.median(xs), p95=sorted(xs)[math.ceil(.95*len(xs))-1],
                 variance=statistics.variance(xs), samples=xs)
+
+
 @contextlib.contextmanager
 def engine(binary, shader):
     command = [binary, '--model', a.model, '--shader', shader, '--max-seq', '1024', '--mode', 'serve-stdio']
@@ -78,8 +83,12 @@ with contextlib.ExitStack() as stack:
     rows = [[] for _ in engines]
     for i in range(a.trials + 2):
         order = range(len(engines))
-        for j in (reversed(order) if i % 2 else order):
-            first, row = run(engines[j])
+        batches = [[] for _ in engines]
+        for k, ids in enumerate(prompts):
+            for j in (reversed(order) if (i + k) % 2 else order):
+                batches[j].append(request(engines[j], ids))
+        for j, batch in enumerate(batches):
+            first, row = aggregate(batch)
             if gold is None:
                 gold = first
             if i >= 2:
